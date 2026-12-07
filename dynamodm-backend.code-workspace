@@ -1,10 +1,12 @@
 {
 	"folders": [
 		{
-			"path": "."
+			"name": "dynamodm-frontend",
+			"path": "../dynamodm-frontend"
 		},
 		{
-			"path": "../dynamodm-frontend"
+			"name": "dynamodm-backend",
+			"path": "."
 		}
 	],
 	"settings": {}

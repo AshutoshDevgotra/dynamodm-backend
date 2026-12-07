@@ -27,6 +27,8 @@ import { AppError } from '../../middleware/errorHandler';
 import {
   buildInstagramBusinessLoginUrl,
   getInstagramCallbackUrl,
+  getOrangeFlowInstagramAppId,
+  getOrangeFlowInstagramAppSecret,
 } from '../../config/instagram';
 import { getFrontendUrl } from '../../config/frontend';
 import { connectDB } from '../../config/database';
@@ -343,7 +345,7 @@ router.get('/instagram', (req: Request, res: Response): void => {
   const plan = typeof req.query.plan === 'string' ? req.query.plan : '';
   const state = plan ? `placeholder|plan=${plan}` : 'placeholder';
   res.redirect(buildInstagramBusinessLoginUrl({
-    clientId: process.env.INSTAGRAM_APP_ID as string,
+    clientId: getOrangeFlowInstagramAppId(),
     redirectUri: getInstagramCallbackUrl(),
     state,
   }));
@@ -358,8 +360,8 @@ router.get('/instagram/callback', async (req: Request, res: Response): Promise<v
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
-        client_id: process.env.INSTAGRAM_APP_ID!,
-        client_secret: process.env.INSTAGRAM_APP_SECRET!,
+        client_id: getOrangeFlowInstagramAppId(),
+        client_secret: getOrangeFlowInstagramAppSecret(),
         grant_type: 'authorization_code',
         redirect_uri: getInstagramCallbackUrl(),
         code,
@@ -381,6 +383,76 @@ router.get('/instagram/callback', async (req: Request, res: Response): Promise<v
   } catch (error: any) {
     throw new AppError(error.message || 'Instagram authentication failed.', 401);
   }
+});
+
+/**
+ * Server-to-server SSO bridge for Orange Creator (mobile-authenticated creators).
+ * Exchanges a trusted Orange Creator user identity for an Orange Flow JWT.
+ */
+router.post('/internal-bridge', async (req: Request, res: Response): Promise<void> => {
+  const configuredSecret =
+    process.env.ORANGEFLOW_INTERNAL_SECRET?.trim() ||
+    process.env.INTERNAL_SERVICE_SECRET?.trim() ||
+    '';
+  if (!configuredSecret) {
+    throw new AppError('Internal bridge secret is not configured on Orange Flow.', 503);
+  }
+
+  const providedSecret = typeof req.headers['x-service-secret'] === 'string'
+    ? req.headers['x-service-secret'].trim()
+    : '';
+  const providedBuf = Buffer.from(providedSecret);
+  const configuredBuf = Buffer.from(configuredSecret);
+  if (providedBuf.length !== configuredBuf.length || !crypto.timingSafeEqual(providedBuf, configuredBuf)) {
+    throw new AppError('Invalid internal service secret.', 401);
+  }
+
+  const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const rawPhone = typeof req.body?.phone === 'string' ? req.body.phone.replace(/\D/g, '') : '';
+  const rawExternalId = typeof req.body?.externalUserId === 'string' ? req.body.externalUserId.trim() : '';
+  const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+
+  if (!rawEmail && !rawPhone && !rawExternalId) {
+    throw new AppError('At least one of phone, email, or externalUserId is required.', 400);
+  }
+
+  const resolvedEmail =
+    rawEmail ||
+    (rawPhone
+      ? `creator+${rawPhone}@orangecreator.internal`
+      : `creator+${rawExternalId.replace(/[^a-zA-Z0-9._-]/g, '')}@orangecreator.internal`);
+  const resolvedName = rawName || (rawPhone ? `Creator ${rawPhone.slice(-4)}` : 'Orange Creator');
+
+  let user = await User.findOne({ email: resolvedEmail });
+  if (!user) {
+    user = await User.create({
+      email: resolvedEmail,
+      name: resolvedName,
+      role: 'CREATOR',
+      isVerified: true,
+      isActive: true,
+    });
+    await Subscription.create({ userId: user._id, plan: 'free', status: 'active' });
+  } else {
+    const existingSub = await Subscription.findOne({ userId: user._id });
+    if (!existingSub) {
+      await Subscription.create({ userId: user._id, plan: 'free', status: 'active' });
+    }
+  }
+
+  const token = generateToken({
+    id: user._id.toString(),
+    role: user.role,
+    email: user.email,
+  });
+
+  res.json({
+    success: true,
+    data: {
+      token,
+      user: safeUser(user),
+    },
+  });
 });
 
 export default router;

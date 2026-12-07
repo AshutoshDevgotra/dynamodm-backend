@@ -2,6 +2,10 @@ import { Router, Request, Response } from 'express';
 import crypto from 'crypto';
 import { logger } from '../../utils/logger';
 import { processWebhookEvent } from '../../engine/ruleEngine';
+import {
+  getOrangeFlowInstagramAppSecret,
+  getOrangeFlowWebhookVerifyToken,
+} from '../../config/instagram';
 
 const router = Router();
 
@@ -10,7 +14,7 @@ router.get('/', (req: Request, res: Response): void => {
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
 
-  const verifyToken = process.env.WEBHOOK_VERIFY_TOKEN;
+  const verifyToken = getOrangeFlowWebhookVerifyToken();
 
   if (mode === 'subscribe' && token === verifyToken) {
     logger.info('✅ Instagram webhook verified');
@@ -32,7 +36,7 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
 
   const signature = req.headers['x-hub-signature-256'];
   const rawBody = (req as any).rawBody;
-  const appSecret = process.env.INSTAGRAM_APP_SECRET;
+  const appSecret = getOrangeFlowInstagramAppSecret();
   if (!signature || !rawBody || !appSecret) {
     res.status(401).json({ success: false, message: 'Invalid webhook signature.' });
     return;

@@ -16,6 +16,8 @@ import {
 import {
   buildInstagramBusinessLoginUrl,
   getInstagramCallbackUrl,
+  getOrangeFlowInstagramAppId,
+  getOrangeFlowInstagramAppSecret,
   INSTAGRAM_REQUIRED_SCOPES,
 } from '../../config/instagram';
 import { getFrontendUrl } from '../../config/frontend';
@@ -103,20 +105,35 @@ async function subscribeInstagramWebhooks(instagramUserId: string, accessToken: 
   logger.info(`✅ Subscribed Instagram account ${instagramUserId} to comment, live-comment, story-reply, and message webhooks`);
 }
 
+const isSafeMobileRedirect = (value: unknown): value is string => {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return /^(orangecreator|exp|exps|https):\/\//i.test(trimmed) && !/[\r\n]/.test(trimmed);
+};
+
 router.get('/login', authenticate, requireInstagramAccess, async (req: AuthRequest, res: Response): Promise<void> => {
   const token = req.headers.authorization?.startsWith('Bearer ')
     ? req.headers.authorization.slice(7).trim()
     : '';
   if (!token) throw new AppError('A valid session is required to connect Instagram.', 401);
+  const mobileRedirect = isSafeMobileRedirect(req.query.mobileRedirect)
+    ? req.query.mobileRedirect.trim()
+    : undefined;
   // The Instagram identity is only known at callback time; checking here would
   // prevent an account already at its limit from reconnecting an existing identity.
   const redirectUri = getInstagramCallbackUrl();
-  logger.info('Starting Instagram OAuth flow', { redirectUri });
+  logger.info('Starting Instagram OAuth flow', { redirectUri, hasMobileRedirect: Boolean(mobileRedirect) });
   const authUrl = buildInstagramBusinessLoginUrl({
-    clientId: process.env.INSTAGRAM_APP_ID as string,
+    clientId: getOrangeFlowInstagramAppId(),
     redirectUri,
     state: jwt.sign(
-      { sub: req.user!.id, purpose: 'instagram_oauth', wasHouseOfOrange: req.user!.isHouseOfOrange === true, nonce: crypto.randomBytes(16).toString('hex') },
+      {
+        sub: req.user!.id,
+        purpose: 'instagram_oauth',
+        wasHouseOfOrange: req.user!.isHouseOfOrange === true,
+        ...(mobileRedirect ? { mobileRedirect } : {}),
+        nonce: crypto.randomBytes(16).toString('hex'),
+      },
       process.env.JWT_SECRET as string,
       { expiresIn: '10m' },
     ),
@@ -174,11 +191,15 @@ router.get('/callback', async (req: Request, res: Response): Promise<void> => {
 
   let userId = '';
   let wasHouseOfOrange = false;
+  let mobileRedirect: string | undefined;
   try {
-    const decoded = jwt.verify(state, process.env.JWT_SECRET as string) as { sub?: string; purpose?: string; wasHouseOfOrange?: boolean };
+    const decoded = jwt.verify(state, process.env.JWT_SECRET as string) as { sub?: string; purpose?: string; wasHouseOfOrange?: boolean; mobileRedirect?: string };
     if (decoded.purpose !== 'instagram_oauth' || !decoded.sub) throw new Error('Invalid OAuth state');
     userId = decoded.sub;
     wasHouseOfOrange = decoded.wasHouseOfOrange === true;
+    if (isSafeMobileRedirect(decoded.mobileRedirect)) {
+      mobileRedirect = decoded.mobileRedirect;
+    }
   } catch (err) {
     res.status(401).send('Access denied. Invalid or missing session token in state.');
     return;
@@ -189,10 +210,12 @@ router.get('/callback', async (req: Request, res: Response): Promise<void> => {
     if (wasHouseOfOrange && callbackRequest.user.isHouseOfOrange !== true) {
       throw new AppError('House of Orange membership is no longer active.', 403);
     }
+    const appId = getOrangeFlowInstagramAppId();
+    const appSecret = getOrangeFlowInstagramAppSecret();
     const shortLivedRes = await exchangeCodeForToken(
       code,
-      process.env.INSTAGRAM_APP_ID as string,
-      process.env.INSTAGRAM_APP_SECRET as string,
+      appId,
+      appSecret,
       getInstagramCallbackUrl()
     );
 
@@ -201,7 +224,7 @@ router.get('/callback', async (req: Request, res: Response): Promise<void> => {
 
     const longLivedRes = await exchangeToLongLivedToken(
       shortToken,
-      process.env.INSTAGRAM_APP_SECRET as string
+      appSecret
     );
 
     const { access_token: longToken, expires_in } = longLivedRes;
@@ -276,6 +299,15 @@ router.get('/callback', async (req: Request, res: Response): Promise<void> => {
     );
 
     logger.info(`✅ OAuth complete for IG user ${igUserId}`);
+
+    if (mobileRedirect) {
+      const separator = mobileRedirect.includes('?') ? '&' : '?';
+      res.redirect(
+        302,
+        `${mobileRedirect}${separator}connected=true&igUserId=${encodeURIComponent(instagramUserId)}&igUsername=${encodeURIComponent(igProfile.username || '')}`
+      );
+      return;
+    }
 
     const frontendUrl = getFrontendUrl();
     // Complete the OAuth flow with a server-side redirect. This works in the

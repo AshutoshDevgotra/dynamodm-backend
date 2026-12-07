@@ -42,13 +42,14 @@ export async function sendInstagramDM(data: DMJobData): Promise<void> {
     igUserId: automation.instagramUserId || igUserId
   }).select('+igAccessToken');
   
-  if (!account?.igAccessToken) {
+  if (!account?.igAccessToken || !(account.igUserId || igUserId)) {
     logger.error(`❌ Instagram account ${automation.instagramAccountId} not found or not connected for creator ${creatorId}`);
     const reconnectError = new Error('Automation Instagram account not connected or token missing.');
     (reconnectError as any).requiresReconnect = true;
     throw reconnectError;
   }
 
+  const senderIgUserId = account.igUserId || igUserId;
   const accessToken = decryptToken(account.igAccessToken);
   logger.info(`🔑 Token decrypted for Instagram account ${account.igUsername || account.igUserId}`);
 
@@ -68,14 +69,14 @@ export async function sendInstagramDM(data: DMJobData): Promise<void> {
   try {
     if (commentId) {
       try {
-        await privateReplyToComment(account.igUserId, commentId, messageText, accessToken, buttons, attachmentUrl);
+        await privateReplyToComment(senderIgUserId, commentId, messageText, accessToken, buttons, attachmentUrl);
       } catch (error) {
         if (!buttons?.length || isInstagramSessionInvalidated(error)) throw error;
         // If private reply by commentId with template fails, attempt direct sendDM to recipientId
         let sentDirect = false;
         if (recipientId) {
           try {
-            await sendDM(account.igUserId, recipientId, messageText, accessToken, buttons, attachmentUrl);
+            await sendDM(senderIgUserId, recipientId, messageText, accessToken, buttons, attachmentUrl);
             sentDirect = true;
             logger.info('Private reply failed with template, but direct sendDM with buttons succeeded', { recipientId });
           } catch (directErr) {
@@ -93,7 +94,7 @@ export async function sendInstagramDM(data: DMJobData): Promise<void> {
             .map((button) => `👉 ${button.title}: ${button.url}`)
             .join('\n');
           await privateReplyToComment(
-            account.igUserId,
+            senderIgUserId,
             commentId,
             buttonLinks ? `${messageText}\n\n${buttonLinks}` : messageText,
             accessToken,
@@ -101,7 +102,7 @@ export async function sendInstagramDM(data: DMJobData): Promise<void> {
         }
       }
     } else {
-      await sendDM(account.igUserId, recipientId, messageText, accessToken, buttons, attachmentUrl);
+      await sendDM(senderIgUserId, recipientId, messageText, accessToken, buttons, attachmentUrl);
     }
 
     logger.info(`✅ DM sent successfully to ${recipientId}`);
