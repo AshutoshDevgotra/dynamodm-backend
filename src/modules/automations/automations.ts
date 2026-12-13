@@ -157,8 +157,8 @@ const parseAutomationPayload = (body: any): IAutomationParsed => {
         enabled: Boolean(body.publicReply?.enabled ?? sendPublicReply),
         message: String(body.publicReply?.message ?? publicReplyMessage ?? '').trim(),
         messages: Array.isArray(body.publicReply?.messages ?? body.publicReplyMessages)
-          ? (body.publicReply?.messages ?? body.publicReplyMessages).map((message: unknown) => String(message).trim()).filter(Boolean).slice(0, 3)
-          : String(body.publicReply?.message ?? publicReplyMessage ?? '').split(/\r?\n/).map((message) => message.trim()).filter(Boolean).slice(0, 3),
+          ? (body.publicReply?.messages ?? body.publicReplyMessages).map((message: unknown) => String(message).trim()).filter(Boolean)
+          : String(body.publicReply?.message ?? publicReplyMessage ?? '').split(/\r?\n/).map((message) => message.trim()).filter(Boolean),
       },
       aiFallback: { enabled: Boolean(aiFallback), instruction: String(aiFallbackInstruction || '').trim() },
       excludedKeywords: String(excludedKeywords || '').split(',').map((value) => value.trim().toLowerCase()).filter(Boolean),
@@ -189,8 +189,8 @@ const parseAutomationPayload = (body: any): IAutomationParsed => {
 
   const publicReplyEnabled = Boolean(body.publicReply?.enabled ?? sendPublicReply);
   const publicReplyMessages = Array.isArray(body.publicReplyMessages)
-    ? body.publicReplyMessages.map((message: unknown) => String(message).trim()).filter(Boolean).slice(0, 3)
-    : String(publicReplyMessage ?? (triggerTypeUpper === 'COMMENT' ? 'Check your DM. Link has been sent.' : '')).split(/\r?\n/).map((message) => message.trim()).filter(Boolean).slice(0, 3);
+    ? body.publicReplyMessages.map((message: unknown) => String(message).trim()).filter(Boolean)
+    : String(publicReplyMessage ?? (triggerTypeUpper === 'COMMENT' ? 'Check your DM. Link has been sent.' : '')).split(/\r?\n/).map((message) => message.trim()).filter(Boolean);
   const publicReplyText = publicReplyMessages[0] || '';
   if (publicReplyEnabled && publicReplyMessages.length < 2) {
     throw new AppError('Add at least 2 public reply variants when public replies are enabled.', 400);
