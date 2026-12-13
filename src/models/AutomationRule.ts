@@ -104,5 +104,7 @@ const AutomationSchema = new Schema<IAutomation>(
 );
 
 AutomationSchema.index({ creatorId: 1, isActive: 1 });
+AutomationSchema.index({ creatorId: 1, instagramAccountId: 1, createdAt: -1 });
+AutomationSchema.index({ creatorId: 1, createdAt: -1 });
 
 export const Automation = mongoose.model<IAutomation>('Automation', AutomationSchema);

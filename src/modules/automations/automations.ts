@@ -265,18 +265,21 @@ async function generateAutomationName(account: { _id: unknown; igUsername?: stri
   return `@${account.igUsername || 'Instagram'} · ${part} Flow ${sequence}`;
 }
 
-const formatAutomation = (auto: any) => {
+const formatAutomation = (auto: any, accountMap?: Map<string, any>) => {
   const doc = auto && auto.toObject ? auto.toObject() : auto;
   if (!doc) return auto;
   const sendDmStep = doc.flow?.find((s: any) => s.type === 'SEND_DM');
   const delayStep = doc.flow?.find((s: any) => s.type === 'DELAY' || (s.delaySeconds && s.delaySeconds > 0));
+  const populatedAccount = doc.instagramAccountId && typeof doc.instagramAccountId === 'object' && 'igUsername' in doc.instagramAccountId
+    ? doc.instagramAccountId
+    : accountMap?.get(String(doc.instagramAccountId || ''));
 
   return {
     ...doc,
-    instagramAccount: doc.instagramAccountId && typeof doc.instagramAccountId === 'object' ? {
-      _id: doc.instagramAccountId._id,
-      igUsername: doc.instagramAccountId.igUsername,
-      profilePictureUrl: doc.instagramAccountId.profilePictureUrl,
+    instagramAccount: populatedAccount ? {
+      _id: populatedAccount._id,
+      igUsername: populatedAccount.igUsername,
+      profilePictureUrl: populatedAccount.profilePictureUrl || populatedAccount.profilePic || populatedAccount.profile?.avatar,
     } : undefined,
     keywords: doc.trigger?.keywords || [],
     triggerType: doc.trigger?.type?.toLowerCase() || 'comment',
@@ -304,41 +307,61 @@ const formatAutomation = (auto: any) => {
 // GET /api/automations
 router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
   const requestedAccountId = typeof req.query.instagramAccountId === 'string' ? req.query.instagramAccountId : '';
-  
+
   if (requestedAccountId) {
-    // Filter by specific Instagram account
-    const account = await CreatorAccount.findOne({ userId: req.user!.id, isConnected: true, _id: requestedAccountId }).select('_id igUserId');
+    const account = await CreatorAccount.findOne({ userId: req.user!.id, isConnected: true, _id: requestedAccountId })
+      .select('_id igUserId igUsername profilePic profile.avatar')
+      .lean();
     if (!account?.igUserId) {
       res.json({ success: true, data: { automations: [] } });
       return;
     }
+    const accountMap = new Map<string, any>([[String(account._id), account]]);
     const filter: Record<string, unknown> = { creatorId: req.user!.id, instagramAccountId: account._id, instagramUserId: account.igUserId };
-    const automations = await Automation.find(filter).populate('instagramAccountId', 'igUsername profilePictureUrl').sort({ createdAt: -1 });
-    res.json({ success: true, data: { automations: automations.map(formatAutomation) } });
+    const automations = await Automation.find(filter).sort({ createdAt: -1 }).lean();
+    res.json({ success: true, data: { automations: automations.map((auto) => formatAutomation(auto, accountMap)) } });
     return;
   }
 
   // No specific account requested - show automations from ALL connected accounts
-  const accounts = await CreatorAccount.find({ userId: req.user!.id, isConnected: true }).select('_id igUserId');
-  
+  const accounts = await CreatorAccount.find({ userId: req.user!.id, isConnected: true })
+    .select('_id igUserId igUsername profilePic profile.avatar')
+    .lean();
+
   if (accounts.length === 0) {
     res.json({ success: true, data: { automations: [] } });
     return;
   }
 
-  // One-time compatibility migration for rules created before Instagram
-  // account binding was stored. Bind to the first connected account.
   const firstAccount = accounts[0];
-  await Automation.updateMany(
-    { creatorId: req.user!.id, instagramAccountId: { $exists: false } },
-    { $set: { instagramAccountId: firstAccount._id, instagramUserId: firstAccount.igUserId } },
-  );
+  const accountIds = accounts.map((acc) => acc._id);
+  const accountMap = new Map<string, any>(accounts.map((acc) => [String(acc._id), acc]));
 
-  // Fetch automations across all connected accounts
-  const accountIds = accounts.map(acc => acc._id);
-  const filter: Record<string, unknown> = { creatorId: req.user!.id, instagramAccountId: { $in: accountIds } };
-  const automations = await Automation.find(filter).populate('instagramAccountId', 'igUsername profilePictureUrl').sort({ createdAt: -1 });
-  res.json({ success: true, data: { automations: automations.map(formatAutomation) } });
+  const automations = await Automation.find({
+    creatorId: req.user!.id,
+    $or: [
+      { instagramAccountId: { $in: accountIds } },
+      { instagramAccountId: { $exists: false } },
+    ],
+  })
+    .sort({ createdAt: -1 })
+    .lean();
+
+  // Lazily backfill any legacy rules missing instagramAccountId without blocking GET.
+  if (automations.some((auto) => !auto.instagramAccountId)) {
+    void Automation.updateMany(
+      { creatorId: req.user!.id, instagramAccountId: { $exists: false } },
+      { $set: { instagramAccountId: firstAccount._id, instagramUserId: firstAccount.igUserId } },
+    ).catch(() => {});
+    for (const auto of automations) {
+      if (!auto.instagramAccountId) {
+        auto.instagramAccountId = firstAccount._id;
+        auto.instagramUserId = firstAccount.igUserId || '';
+      }
+    }
+  }
+
+  res.json({ success: true, data: { automations: automations.map((auto) => formatAutomation(auto, accountMap)) } });
 });
 
 // POST /api/automations

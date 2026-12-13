@@ -97,4 +97,6 @@ const CreatorAccountSchema = new Schema<ICreatorAccount>(
   { timestamps: true }
 );
 
+CreatorAccountSchema.index({ userId: 1, isConnected: 1, updatedAt: -1 });
+
 export const CreatorAccount = mongoose.model<ICreatorAccount>('CreatorAccount', CreatorAccountSchema);

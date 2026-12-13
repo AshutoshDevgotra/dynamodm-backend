@@ -71,6 +71,17 @@ function selectedAccountId(value: unknown): string | undefined {
 
 const router = Router();
 const INSTAGRAM_API = 'https://graph.instagram.com/v23.0';
+const STATUS_REFRESH_TTL_MS = 15 * 60 * 1000;
+const POSTS_CACHE_TTL_MS = 60 * 1000;
+const statusRefreshTimestamps = new Map<string, number>();
+const postsCache = new Map<string, { posts: any[]; expiresAt: number }>();
+
+function clearUserPostsCache(userId: string): void {
+  const prefix = `${userId}:`;
+  for (const key of postsCache.keys()) {
+    if (key.startsWith(prefix)) postsCache.delete(key);
+  }
+}
 
 const ALGO = 'aes-256-gcm';
 const KEY = Buffer.from(process.env.ENCRYPTION_KEY || '0'.repeat(64), 'hex');
@@ -297,6 +308,8 @@ router.get('/callback', async (req: Request, res: Response): Promise<void> => {
       { $set: updatePayload },
       { upsert: true, new: true }
     );
+    clearUserPostsCache(userId);
+    statusRefreshTimestamps.set(instagramUserId, Date.now());
 
     logger.info(`✅ OAuth complete for IG user ${igUserId}`);
 
@@ -320,38 +333,51 @@ router.get('/callback', async (req: Request, res: Response): Promise<void> => {
 });
 
 router.get('/status', authenticate, requireInstagramAccess, async (req: AuthRequest, res: Response): Promise<void> => {
-  const accounts = await CreatorAccount.find({ userId: req.user!.id }).sort({ updatedAt: -1 }).select('+igAccessToken');
+  const accounts = await CreatorAccount.find({ userId: req.user!.id }).sort({ updatedAt: -1 }).select('+igAccessToken').lean();
   const account = accounts.find((candidate) => candidate.isConnected) || accounts[0];
+  const forceRefresh = req.query.refresh === 'true';
+
   if (account?.isConnected && account.igAccessToken && account.igUserId) {
-    try {
-      const accessToken = decryptToken(account.igAccessToken);
-      const profile = await getProfile(account.igUserId, accessToken);
-      const instagramUserId = profile.user_id || account.igUserId;
-      if (instagramUserId !== account.igUserId) {
-        account.igUserId = instagramUserId;
-        await account.save();
+    const lastRefresh = statusRefreshTimestamps.get(account.igUserId) || 0;
+    const isStale = Date.now() - lastRefresh > STATUS_REFRESH_TTL_MS;
+    const refreshStatus = async () => {
+      try {
+        const accessToken = decryptToken(account.igAccessToken!);
+        const profile = await getProfile(account.igUserId!, accessToken);
+        const instagramUserId = profile.user_id || account.igUserId!;
+        if (instagramUserId !== account.igUserId) {
+          await CreatorAccount.updateOne({ _id: account._id }, { $set: { igUserId: instagramUserId } });
+          account.igUserId = instagramUserId;
+        }
+        await subscribeInstagramWebhooks(instagramUserId, accessToken);
+        statusRefreshTimestamps.set(instagramUserId, Date.now());
+      } catch (subscriptionError: any) {
+        logger.warn('Instagram webhook subscription refresh failed', subscriptionError?.response?.data || subscriptionError?.message || subscriptionError);
       }
-      await subscribeInstagramWebhooks(instagramUserId, accessToken);
-    } catch (subscriptionError: any) {
-      logger.warn('Instagram webhook subscription refresh failed', subscriptionError?.response?.data || subscriptionError?.message || subscriptionError);
+    };
+
+    if (forceRefresh) {
+      await refreshStatus();
+    } else if (isStale) {
+      statusRefreshTimestamps.set(account.igUserId, Date.now());
+      void refreshStatus();
     }
   }
-  const accountData = account?.toObject() as unknown as Record<string, unknown> | undefined;
-  if (accountData) {
-    delete accountData.igAccessToken;
-    if (accountData.igUsername) accountData.webUrl = `https://www.instagram.com/${accountData.igUsername}/`;
-  }
-  const serializedAccounts = accounts.map((candidate) => {
-    const data = candidate.toObject() as unknown as Record<string, unknown>;
+
+  const serializeAccount = (candidate: any) => {
+    const data = candidate && candidate.toObject ? candidate.toObject() : { ...candidate };
     delete data.igAccessToken;
     if (data.igUsername) data.webUrl = `https://www.instagram.com/${data.igUsername}/`;
     return data;
-  });
+  };
+
+  const accountData = account ? serializeAccount(account) : null;
+  const serializedAccounts = accounts.map(serializeAccount);
   res.json({
     success: true,
     data: {
       isConnected: Boolean(account?.isConnected),
-      account: accountData || null,
+      account: accountData,
       accounts: serializedAccounts,
     },
   });
@@ -360,6 +386,7 @@ router.get('/status', authenticate, requireInstagramAccess, async (req: AuthRequ
 router.get('/posts', authenticate, requireInstagramAccess, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const accountId = selectedAccountId(req.query.instagramAccountId);
+    const forceRefresh = req.query.refresh === 'true';
     const account = await CreatorAccount.findOne({ userId: req.user!.id, isConnected: true, ...(accountId ? { _id: accountId } : {}) }).select('+igAccessToken');
     if (!account || !account.igAccessToken || !account.igUserId) {
       if (accountId) throw new AppError('Connected Instagram account not found.', 404);
@@ -367,24 +394,33 @@ router.get('/posts', authenticate, requireInstagramAccess, async (req: AuthReque
       return;
     }
 
-    const token = decryptToken(account.igAccessToken);
-    const profile = await getProfile(account.igUserId, token);
-    const instagramUserId = profile.user_id || account.igUserId;
+    const cacheKey = `${req.user!.id}:${account.igUserId}`;
+    if (!forceRefresh) {
+      const cached = postsCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        res.json({ success: true, data: { posts: cached.posts } });
+        return;
+      }
+    }
 
-    if (instagramUserId !== account.igUserId) {
-      await CreatorAccount.updateOne(
-        { _id: account._id },
-        { $set: { igUserId: instagramUserId } },
-      );
-      logger.info(`Migrated stored Instagram user ID for @${profile.username}`);
+    const token = decryptToken(account.igAccessToken);
+    let instagramUserId = account.igUserId;
+    if (forceRefresh) {
+      const profile = await getProfile(account.igUserId, token);
+      instagramUserId = profile.user_id || account.igUserId;
+      if (instagramUserId !== account.igUserId) {
+        await CreatorAccount.updateOne(
+          { _id: account._id },
+          { $set: { igUserId: instagramUserId } },
+        );
+        logger.info(`Migrated stored Instagram user ID for @${profile.username}`);
+      }
     }
 
     const posts = await getMedia(instagramUserId, token, 30);
-    
-    // Debug logging to troubleshoot reels visibility
-    const postTypes = posts.map(p => ({ id: p.id, media_type: p.media_type, media_product_type: p.media_product_type }));
-    logger.info(`Fetched ${posts.length} posts for @${profile.username}:`, postTypes);
-    
+    if (postsCache.size > 500) postsCache.clear();
+    postsCache.set(cacheKey, { posts, expiresAt: Date.now() + POSTS_CACHE_TTL_MS });
+
     res.json({ success: true, data: { posts } });
   } catch (err: any) {
     if (err instanceof AppError) throw err;
@@ -413,6 +449,7 @@ router.delete('/disconnect', authenticate, requireInstagramAccess, async (req: A
     }
   );
   if (accountId && !account) throw new AppError('Connected Instagram account not found.', 404);
+  clearUserPostsCache(req.user!.id);
   res.json({ success: true, message: 'Instagram account disconnected.' });
 });
 

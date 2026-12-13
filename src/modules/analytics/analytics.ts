@@ -12,22 +12,19 @@ router.use(authenticate, requireActiveSubscription);
 // GET /api/analytics/summary
 router.get('/summary', async (req: AuthRequest, res: Response): Promise<void> => {
   const creatorId = req.user!.id;
-  const account = await CreatorAccount.findOne({ userId: creatorId, isConnected: true }).select('_id igUserId');
+  const account = await CreatorAccount.findOne({ userId: creatorId, isConnected: true }).select('_id igUserId').lean();
   const automationScope = account ? { instagramAccountId: account._id, instagramUserId: account.igUserId } : { instagramAccountId: null };
   const days = parseInt(req.query.days as string) || 30;
   const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
 
-  const [dmsSent, dmsFailed, leadsTotal, leadsNew, automationsActive] = await Promise.all([
+  const [dmsSent, dmsFailed, leadsTotal, leadsNew, automationsActive, commentsReceived, linkClicks] = await Promise.all([
     DMLog.countDocuments({ creatorId, status: 'sent', createdAt: { $gte: since } }),
     DMLog.countDocuments({ creatorId, status: 'failed', createdAt: { $gte: since } }),
     Lead.countDocuments({ creatorId }),
     Lead.countDocuments({ creatorId, createdAt: { $gte: since } }),
     Automation.countDocuments({ creatorId, isActive: true, ...automationScope }),
-  ]);
-
-  const [commentsReceived, linkClicks] = await Promise.all([
     AnalyticsEvent.countDocuments({ creatorId, eventType: 'comment_received', timestamp: { $gte: since } }),
-    AnalyticsEvent.countDocuments({ creatorId, eventType: 'link_click', timestamp: { $gte: since } })
+    AnalyticsEvent.countDocuments({ creatorId, eventType: 'link_click', timestamp: { $gte: since } }),
   ]);
 
   res.json({
