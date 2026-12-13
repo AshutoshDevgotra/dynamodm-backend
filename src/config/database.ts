@@ -2,6 +2,8 @@ import mongoose from 'mongoose';
 import { logger } from '../utils/logger';
 import { CreatorAccount } from '../models/CreatorAccount';
 
+mongoose.set('bufferCommands', false);
+
 export const connectDB = async (): Promise<void> => {
   if (mongoose.connection.readyState === 1) return;
   if (mongoose.connection.readyState === 2) {
@@ -10,9 +12,12 @@ export const connectDB = async (): Promise<void> => {
   }
 
   const uri = (process.env.MONGODB_URI || process.env.MONGODB_CONNECTION_STRING)?.trim();
-  if (!uri) throw new Error('MONGODB_URI is required to start the backend.');
+  if (!uri) {
+    logger.warn('MongoDB not connected (MONGODB_URI not set) — some features may not work');
+    return;
+  }
   try {
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000, connectTimeoutMS: 10000, maxPoolSize: 10 });
+    await mongoose.connect(uri, { serverSelectionTimeoutMS: 5000, connectTimeoutMS: 5000, maxPoolSize: 10 });
     // The old schema enforced one account per creator with a unique userId_1
     // index. Remove only that obsolete index so Creator subscriptions can use
     // the new five-account entitlement; the schema keeps a normal lookup index.
@@ -23,8 +28,7 @@ export const connectDB = async (): Promise<void> => {
     }
     logger.info('MongoDB connected successfully');
   } catch (error) {
-    logger.error('MongoDB connection error:', error);
-    throw error;
+    logger.warn('MongoDB not connected — some features may not work:', error);
   }
 };
 

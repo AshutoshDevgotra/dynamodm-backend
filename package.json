@@ -4,15 +4,16 @@
   "description": "DynamoDM Instagram Automation SaaS Backend",
   "main": "dist/server.js",
   "scripts": {
-    "dev": "nodemon",
+    "dev": "tsx watch src/server.ts",
     "build": "tsc && node -e \"const fs=require('fs'),path=require('path');const src='src/templates',dst='dist/templates';fs.mkdirSync(dst,{recursive:true});fs.readdirSync(src).forEach(f=>fs.copyFileSync(path.join(src,f),path.join(dst,f)))\"",
     "start": "node dist/server.js",
+    "lint": "tsc --noEmit",
     "test": "jest --passWithNoTests"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.600.0",
     "@aws-sdk/s3-request-presigner": "^3.600.0",
-    "@google/generative-ai": "^0.24.1",
+    "@google/genai": "^3.9.0",
     "axios": "^1.7.2",
     "bcryptjs": "^2.4.3",
     "cookie-parser": "^1.4.7",
@@ -34,6 +35,7 @@
     "passport-google-oauth20": "^2.0.0",
     "passport-jwt": "^4.0.1",
     "razorpay": "^2.9.2",
+    "tsx": "^4.23.16",
     "uuid": "^9.0.1",
     "winston": "^3.13.0",
     "zod": "^3.23.8"

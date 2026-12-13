@@ -10,7 +10,7 @@ import { checkFollowerRelationship, publicReplyToComment } from '../lib/instagra
 import crypto from 'crypto';
 import { assertUsageAvailable } from '../utils/usage';
 import { bypassesCoolingPeriod } from '../config/access';
-import { GoogleGenerativeAI } from '@google/generative-ai';
+import { GoogleGenAI } from '@google/genai';
 
 const AUTOMATION_COOLDOWN_MINUTES = Math.max(1, Number(process.env.AUTOMATION_COOLDOWN_MINUTES || 5));
 
@@ -123,9 +123,19 @@ async function aiMatchesComment(text: string, instruction?: string): Promise<boo
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || !instruction?.trim()) return false;
   try {
-    const model = new GoogleGenerativeAI(apiKey).getGenerativeModel({ model: 'gemini-1.5-flash' });
-    const result = await model.generateContent(`Return only YES or NO. Does this Instagram comment match the creator's automation intent?\nIntent: ${instruction}\nComment: ${text}`);
-    return /^yes\b/i.test(result.response.text().trim());
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+    const result = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: `Return only YES or NO. Does this Instagram comment match the creator's automation intent?\nIntent: ${instruction}\nComment: ${text}`,
+    });
+    return /^yes\b/i.test((result.text || '').trim());
   } catch (error) {
     logger.warn('AI comment fallback failed; skipping unmatched comment.');
     return false;

@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { GoogleGenerativeAI } from '@google/generative-ai';
+import { GoogleGenAI } from '@google/genai';
 import { authenticate, requirePaidSubscription, requireRole } from '../../middleware/auth';
 import { CreatorAccount } from '../../models/CreatorAccount';
 
@@ -22,12 +22,21 @@ router.post('/ai-match', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const genAI = new GoogleGenerativeAI(apiKey);
-    
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+
     // 1. Generate Query Embedding
-    const embeddingModel = genAI.getGenerativeModel({ model: 'text-embedding-004' });
-    const result = await embeddingModel.embedContent(query);
-    const queryVector = result.embedding.values;
+    const result = await ai.models.embedContent({
+      model: 'gemini-embedding-2',
+      contents: [query],
+    });
+    const queryVector = result.embeddings?.[0]?.values || [];
 
     // 2. MongoDB Atlas Vector Search
     // Requires an Atlas Search index named 'vector_index' on the 'embedding' field
@@ -64,8 +73,6 @@ router.post('/ai-match', async (req: Request, res: Response): Promise<void> => {
     }
 
     // 3. Gemini RAG - Generate reasoning based on retrieved profiles
-    const generativeModel = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
-    
     const contextStr = creators.map((c, i) => `
     Creator ${i + 1}:
     Name: ${c.name} (@${c.username})
@@ -83,8 +90,11 @@ ${contextStr}
 
 Write a concise, 2-paragraph recommendation to the brand summarizing why these creators are a good fit for their campaign. Do not invent any creators, only use the ones provided.`;
 
-    const chatResult = await generativeModel.generateContent(prompt);
-    const recommendation = chatResult.response.text();
+    const chatResult = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+    });
+    const recommendation = chatResult.text || '';
 
     res.json({
       success: true,
