@@ -7,7 +7,6 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc && node -e \"const fs=require('fs'),path=require('path');const src='src/templates',dst='dist/templates';fs.mkdirSync(dst,{recursive:true});fs.readdirSync(src).forEach(f=>fs.copyFileSync(path.join(src,f),path.join(dst,f)))\"",
     "start": "node dist/server.js",
-    "lint": "tsc --noEmit",
     "test": "jest --passWithNoTests"
   },
   "dependencies": {

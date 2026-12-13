@@ -22,21 +22,14 @@ router.post('/ai-match', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-
+    const ai = new GoogleGenAI({ apiKey });
+    
     // 1. Generate Query Embedding
     const result = await ai.models.embedContent({
-      model: 'gemini-embedding-2',
-      contents: [query],
+      model: 'text-embedding-004',
+      contents: query,
     });
-    const queryVector = result.embeddings?.[0]?.values || [];
+    const queryVector = result.embeddings?.[0]?.values ?? [];
 
     // 2. MongoDB Atlas Vector Search
     // Requires an Atlas Search index named 'vector_index' on the 'embedding' field
@@ -91,10 +84,10 @@ ${contextStr}
 Write a concise, 2-paragraph recommendation to the brand summarizing why these creators are a good fit for their campaign. Do not invent any creators, only use the ones provided.`;
 
     const chatResult = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-2.5-flash',
       contents: prompt,
     });
-    const recommendation = chatResult.text || '';
+    const recommendation = chatResult.text ?? '';
 
     res.json({
       success: true,

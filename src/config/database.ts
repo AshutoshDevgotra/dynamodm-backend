@@ -13,7 +13,7 @@ export const connectDB = async (): Promise<void> => {
 
   const uri = (process.env.MONGODB_URI || process.env.MONGODB_CONNECTION_STRING)?.trim();
   if (!uri) {
-    logger.warn('MongoDB not connected (MONGODB_URI not set) — some features may not work');
+    logger.warn('MONGODB_URI is not configured — MongoDB not connected; some features may not work');
     return;
   }
   try {
@@ -28,7 +28,7 @@ export const connectDB = async (): Promise<void> => {
     }
     logger.info('MongoDB connected successfully');
   } catch (error) {
-    logger.warn('MongoDB not connected — some features may not work:', error);
+    logger.warn('MongoDB not connected — some features may not work', error);
   }
 };
 

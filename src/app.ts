@@ -108,24 +108,21 @@ app.use('/api/academy', academyRoutes);
 // ─── Error Handling ────────────────────────────────────────────────────────────
 app.use(notFound);
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  const msg = String(err?.message || '');
   if (
     err?.name === 'MongooseError' ||
     err?.name === 'MongoNetworkError' ||
     err?.name === 'MongoServerSelectionError' ||
-    (typeof err?.message === 'string' && (
-      err.message.includes('buffering timed out') ||
-      err.message.includes('Client must be connected')
-    ))
+    msg.includes('buffering timed out') ||
+    msg.includes('Client must be connected')
   ) {
     console.warn('[AI Studio] Database offline — returning mock empty response');
     if (req.method === 'GET') {
-      res.json(req.path.endsWith('s') || req.path.endsWith('s/') ? [] : {});
-      return;
+      return res.json(req.path.endsWith('s') || req.path.endsWith('s/') ? [] : {});
     }
-    res.status(503).json({ error: 'Service temporarily unavailable (database offline)' });
-    return;
+    return res.status(503).json({ error: 'Service temporarily unavailable (database offline)' });
   }
-  next(err);
+  return next(err);
 });
 app.use(errorHandler);
 

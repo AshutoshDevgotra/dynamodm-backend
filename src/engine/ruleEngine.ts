@@ -123,19 +123,12 @@ async function aiMatchesComment(text: string, instruction?: string): Promise<boo
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || !instruction?.trim()) return false;
   try {
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+    const ai = new GoogleGenAI({ apiKey });
     const result = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-2.5-flash',
       contents: `Return only YES or NO. Does this Instagram comment match the creator's automation intent?\nIntent: ${instruction}\nComment: ${text}`,
     });
-    return /^yes\b/i.test((result.text || '').trim());
+    return /^yes\b/i.test((result.text ?? '').trim());
   } catch (error) {
     logger.warn('AI comment fallback failed; skipping unmatched comment.');
     return false;
@@ -316,11 +309,15 @@ async function handleComment(creatorId: string, igUserId: string, comment: Comme
     const lead = await Lead.findOneAndUpdate(
       { creatorId, instagramUserId: comment.from.id },
       {
-        $set: { automationRuleId: rule._id },
+        $set: {
+          automationRuleId: rule._id,
+          source: eventTriggerType === 'STORY_REPLY' ? 'story_mention' : 'comment',
+          commentText: comment.text,
+          ...(comment.media?.id ? { postId: comment.media.id } : {}),
+          ...(comment.from.username ? { username: comment.from.username } : {}),
+        },
         $setOnInsert: {
           creatorId, instagramUserId: comment.from.id,
-          username: comment.from.username, source: 'comment',
-          commentText: comment.text, postId: comment.media?.id,
         },
       },
       { upsert: true, new: true }
@@ -377,8 +374,14 @@ async function queueCommentDM(input: {
   const lead = await Lead.findOneAndUpdate(
     { creatorId, instagramUserId: recipientId },
     {
-      $set: { automationRuleId: rule._id },
-      $setOnInsert: { creatorId, instagramUserId: recipientId, username, source: 'comment', commentText, postId },
+      $set: {
+        automationRuleId: rule._id,
+        source: 'comment',
+        commentText,
+        ...(postId ? { postId } : {}),
+        ...(username ? { username } : {}),
+      },
+      $setOnInsert: { creatorId, instagramUserId: recipientId },
     },
     { upsert: true, new: true }
   );
@@ -531,7 +534,7 @@ async function handleDM(creatorId: string, igUserId: string, msg: DMMessage, enc
     if (!existingLead) await assertUsageAvailable(creatorId, 'leads');
     const lead = await Lead.findOneAndUpdate(
       { creatorId, instagramUserId: fromId },
-      { $set: { email: emailMatch, source: 'manual' }, $setOnInsert: { creatorId, instagramUserId: fromId, username: 'Unknown' } },
+      { $set: { email: emailMatch }, $setOnInsert: { creatorId, instagramUserId: fromId, username: 'Unknown', source: 'manual' } },
       { upsert: true, new: true, setDefaultsOnInsert: true },
     );
     let pendingRule = lead?.automationRuleId
@@ -598,10 +601,13 @@ async function handleDM(creatorId: string, igUserId: string, msg: DMMessage, enc
     const lead = await Lead.findOneAndUpdate(
       { creatorId, instagramUserId: fromId },
       {
+        $set: {
+          automationRuleId: rule._id,
+          commentText: messageText,
+        },
         $setOnInsert: {
           creatorId, instagramUserId: fromId,
           username: 'Unknown', source: 'dm',
-          commentText: messageText, automationRuleId: rule._id,
         },
       },
       { upsert: true, new: true }

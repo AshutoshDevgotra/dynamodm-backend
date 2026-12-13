@@ -313,7 +313,7 @@ router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
       return;
     }
     const filter: Record<string, unknown> = { creatorId: req.user!.id, instagramAccountId: account._id, instagramUserId: account.igUserId };
-    const automations = await Automation.find(filter).sort({ createdAt: -1 });
+    const automations = await Automation.find(filter).populate('instagramAccountId', 'igUsername profilePictureUrl').sort({ createdAt: -1 });
     res.json({ success: true, data: { automations: automations.map(formatAutomation) } });
     return;
   }

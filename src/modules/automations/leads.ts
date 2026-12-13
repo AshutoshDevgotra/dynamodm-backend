@@ -22,7 +22,7 @@ router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
   }
 
   const [leads, total] = await Promise.all([
-    Lead.find(query).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit),
+    Lead.find(query).sort({ updatedAt: -1, createdAt: -1 }).skip((page - 1) * limit).limit(limit),
     Lead.countDocuments(query),
   ]);
 
@@ -31,7 +31,7 @@ router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
 
 // GET /api/leads/export
 router.get('/export', async (req: AuthRequest, res: Response): Promise<void> => {
-  const leads = await Lead.find({ creatorId: req.user!.id }).sort({ createdAt: -1 }).limit(10000);
+  const leads = await Lead.find({ creatorId: req.user!.id }).sort({ updatedAt: -1, createdAt: -1 }).limit(10000);
   const csvCell = (value: unknown) => {
     const text = String(value ?? '');
     // Quote every field and neutralize spreadsheet formula execution.
