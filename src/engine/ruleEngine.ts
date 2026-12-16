@@ -303,6 +303,39 @@ async function handleComment(creatorId: string, igUserId: string, comment: Comme
       continue;
     }
 
+    if (rule.openingMessage?.enabled) {
+      const openingText = (rule.openingMessage.message || "Hey! Tap below and I'll send the link right over 👇").trim();
+      const openingButtonTitle = (rule.openingMessage.buttonTitle || 'Send me').trim().slice(0, 20);
+      await queueCommentDM({
+        creatorId,
+        igUserId,
+        recipientId: comment.from.id,
+        commentId: eventTriggerType === 'STORY_REPLY' ? undefined : comment.id,
+        rule,
+        message: openingText,
+        username: comment.from.username,
+        commentText: comment.text,
+        postId: comment.media?.id,
+        jobId: `${jobId}:opening`,
+        buttons: [
+          {
+            type: 'postback',
+            title: openingButtonTitle,
+            payload: `OPENING_RESOURCE:${rule._id.toString()}`,
+          },
+        ],
+      });
+      await AnalyticsEvent.create({
+        creatorId,
+        eventType: 'automation_triggered',
+        automationRuleId: rule._id,
+        metadata: { keywords: rule.trigger.keywords, commentText: comment.text, step: 'opening_message' },
+        timestamp: new Date(),
+      });
+      logger.info(`💬 Opening engagement DM queued for ${comment.from.id} (rule ${rule._id})`);
+      continue;
+    }
+
     const existingLead = await Lead.exists({ creatorId, instagramUserId: comment.from.id });
     if (!existingLead) await assertUsageAvailable(creatorId, 'leads');
     await assertUsageAvailable(creatorId, 'dms');
@@ -366,8 +399,9 @@ async function queueCommentDM(input: {
   postId?: string;
   jobId: string;
   buttons?: FollowButton[];
+  attachmentUrl?: string;
 }): Promise<void> {
-  const { creatorId, igUserId, recipientId, commentId, rule, message, username, commentText, postId, jobId, buttons } = input;
+  const { creatorId, igUserId, recipientId, commentId, rule, message, username, commentText, postId, jobId, buttons, attachmentUrl } = input;
   const existingLead = await Lead.exists({ creatorId, instagramUserId: recipientId });
   if (!existingLead) await assertUsageAvailable(creatorId, 'leads');
   await assertUsageAvailable(creatorId, 'dms');
@@ -392,7 +426,7 @@ async function queueCommentDM(input: {
   });
   await DMJob.create({
     jobId, dmLogId: dmLog._id.toString(), creatorId, igUserId,
-    recipientId, commentId, message, buttons, automationRuleId: rule._id.toString(), nextAttemptAt: new Date(),
+    recipientId, commentId, message, ...(attachmentUrl ? { attachmentUrl } : {}), buttons, automationRuleId: rule._id.toString(), nextAttemptAt: new Date(),
   });
   await DMLog.findByIdAndUpdate(dmLog._id, { jobId });
 }
@@ -463,6 +497,28 @@ async function handleFollowPostback(
   encryptedAccessToken?: string,
   igUsername?: string,
 ): Promise<void> {
+  const openingMatch = msg.postback?.payload.match(/^OPENING_RESOURCE:([a-f0-9]{24})$/i);
+  if (openingMatch) {
+    const rule = await Automation.findOne({ _id: openingMatch[1], creatorId, instagramUserId: igUserId, isActive: true });
+    if (!rule) return;
+    const sendDmStep = rule.flow.find((step) => step.type === 'SEND_DM' && step.role !== 'PRE_DM');
+    if (!sendDmStep?.content) return;
+
+    await queueCommentDM({
+      creatorId,
+      igUserId,
+      recipientId: msg.sender.id,
+      rule,
+      message: sendDmStep.content,
+      attachmentUrl: sendDmStep.attachment,
+      commentText: msg.postback?.title || '',
+      jobId: crypto.randomBytes(16).toString('hex'),
+      buttons: resolvePrimaryButtons(rule),
+    });
+    logger.info(`✅ Opening button "${msg.postback?.title || ''}" tapped; primary DM queued for ${msg.sender.id}`);
+    return;
+  }
+
   const match = msg.postback?.payload.match(/^FOLLOW_CHECK:([a-f0-9]{24})$/i);
   if (!match || !encryptedAccessToken) return;
 

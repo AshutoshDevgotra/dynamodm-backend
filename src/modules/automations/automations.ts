@@ -40,6 +40,7 @@ type IAutomationParsed = {
   trigger: IAutomationTrigger; flow: IAutomationFlowStep[]; publicReply: IAutomationPublicReply;
   aiFallback?: { enabled: boolean; instruction?: string }; excludedKeywords?: string[]; delaySeconds?: number;
   preDms?: { type: 'FOLLOW' | 'EMAIL'; message: string }[];
+  openingMessage?: { enabled: boolean; message: string; buttonTitle: string };
   primaryDm?: {
     type: 'TEXT' | 'TEXT_BUTTON';
     buttonLabel?: string;
@@ -101,6 +102,13 @@ const parseAutomationPayload = (body: any): IAutomationParsed => {
     buttons,
     primaryDm: primaryDmFromBody,
   } = body;
+
+  const rawOpening = body.openingMessage && typeof body.openingMessage === 'object' ? body.openingMessage : {};
+  const parsedOpeningMessage = {
+    enabled: Boolean(rawOpening.enabled ?? body.openingMessageEnabled),
+    message: String(rawOpening.message ?? body.openingMessageText ?? "Hey! Tap below and I'll send the link right over 👇").trim() || "Hey! Tap below and I'll send the link right over 👇",
+    buttonTitle: (String(rawOpening.buttonTitle ?? body.openingButtonTitle ?? 'Send me').trim() || 'Send me').substring(0, 20),
+  };
 
   // Normalise buttons array — up to 3 web_url buttons from the form
   type ButtonDef = { type: 'web_url'; title: string; url: string };
@@ -164,6 +172,7 @@ const parseAutomationPayload = (body: any): IAutomationParsed => {
       excludedKeywords: String(excludedKeywords || '').split(',').map((value) => value.trim().toLowerCase()).filter(Boolean),
       delaySeconds: Number(delaySeconds) || 0,
       preDms: Array.isArray(preDms) ? preDms.slice(0, 2).map((item: any) => ({ type: (item.type === 'EMAIL' ? 'EMAIL' : 'FOLLOW') as 'FOLLOW' | 'EMAIL', message: String(item.message || '').trim() })).filter((item: any) => item.message) : [],
+      openingMessage: parsedOpeningMessage,
       primaryDm: parsedPrimaryDm,
     };
   }
@@ -252,6 +261,7 @@ const parseAutomationPayload = (body: any): IAutomationParsed => {
     excludedKeywords: String(excludedKeywords || '').split(',').map((value) => value.trim().toLowerCase()).filter(Boolean),
     delaySeconds: delay,
     preDms: Array.isArray(preDms) ? preDms.slice(0, 2).map((item: any) => ({ type: (item.type === 'EMAIL' ? 'EMAIL' : 'FOLLOW') as 'FOLLOW' | 'EMAIL', message: String(item.message || '').trim() })).filter((item: any) => item.message) : [],
+    openingMessage: parsedOpeningMessage,
     primaryDm: parsedPrimaryDm,
   };
 };

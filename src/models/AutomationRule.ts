@@ -32,6 +32,11 @@ export interface IAutomation extends Document {
   excludedKeywords?: string[];
   delaySeconds?: number;
   preDms?: { type: 'FOLLOW' | 'EMAIL'; message: string }[];
+  openingMessage?: {
+    enabled: boolean;
+    message: string;
+    buttonTitle: string;
+  };
   primaryDm?: {
     type: 'TEXT' | 'TEXT_BUTTON';
     buttonLabel?: string;
@@ -81,6 +86,11 @@ const AutomationSchema = new Schema<IAutomation>(
     excludedKeywords: { type: [String], default: [] },
     delaySeconds: { type: Number, default: 0 },
     preDms: [{ type: { type: String, enum: ['FOLLOW', 'EMAIL'] }, message: String }],
+    openingMessage: {
+      enabled: { type: Boolean, default: false },
+      message: { type: String, default: "Hey! Tap below and I'll send the link right over 👇" },
+      buttonTitle: { type: String, default: 'Send me', maxlength: 20 },
+    },
     primaryDm: {
       type: { type: String, enum: ['TEXT', 'TEXT_BUTTON'] },
       buttonLabel: String,
