@@ -23,7 +23,7 @@ export const errorHandler = (err: any, req: Request, res: Response, _next: NextF
 };
 
 export const notFound = (req: Request, res: Response): void => {
-  res.status(404).json({ success: false, message: `Route ${req.originalUrl} not found.` });
+  res.status(404).json({ success: false, message: 'Route not found.' });
 };
 
 export class AppError extends Error {

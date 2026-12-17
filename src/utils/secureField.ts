@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 
-const key = () => Buffer.from((process.env.ENCRYPTION_KEY || '0'.repeat(64)).trim(), 'hex');
+import { getEncryptionKey } from '../config/secrets';
+
+const key = () => getEncryptionKey();
 
 export const encryptSensitiveField = (value: string): string => {
   const iv = crypto.randomBytes(12);

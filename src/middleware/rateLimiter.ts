@@ -28,3 +28,15 @@ export const webhookLimiter = rateLimit({
   legacyHeaders: false,
   skip: (req) => req.headers['x-hub-signature-256'] !== undefined, // trust verified Meta webhooks
 });
+
+export const internalBridgeLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  // Server-to-server SSO bridge (audit H3): legitimate calls succeed, so only
+  // failed attempts count — this caps online brute-forcing of the shared
+  // secret without throttling real creator logins.
+  max: process.env.NODE_ENV === 'production' ? 15 : 40,
+  skipSuccessfulRequests: true,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many internal bridge attempts, please try again in 15 minutes.' },
+});

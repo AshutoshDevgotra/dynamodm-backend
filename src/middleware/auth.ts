@@ -3,6 +3,7 @@ import jwt from 'jsonwebtoken';
 import { User } from '../models/User';
 import { Subscription } from '../models/Subscription';
 import { hasUnlimitedAccess, isHouseOfOrangeMember } from '../config/access';
+import { getJwtSecret } from '../config/secrets';
 
 export type AuthRequest = any;
 
@@ -19,7 +20,7 @@ export const authenticate = async (req: AuthRequest, res: Response, next: NextFu
       return;
     }
 
-    const decoded = jwt.verify(token, process.env.JWT_SECRET as string) as { id: string; role: string; email: string };
+    const decoded = jwt.verify(token, getJwtSecret()) as { id: string; role: string; email: string };
     const user = await User.findById(decoded.id).select('_id role email isActive isHouseOfOrange');
 
     if (!user || !user.isActive) {
@@ -117,7 +118,7 @@ export const requireRole = (...roles: string[]) =>
   };
 
 export const generateToken = (payload: { id: string; role: string; email: string }): string => {
-  return jwt.sign(payload, process.env.JWT_SECRET as string, {
+  return jwt.sign(payload, getJwtSecret(), {
     expiresIn: process.env.JWT_EXPIRES_IN || '7d',
   } as jwt.SignOptions);
 };

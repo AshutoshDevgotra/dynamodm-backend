@@ -5,23 +5,14 @@ import app from './app';
 import { connectDB } from './config/database';
 import { logger } from './utils/logger';
 import { startWorker } from './workers/dmWorker';
+import { validateSecretsAtBoot } from './config/secrets';
 
 const PORT = Number(process.env.PORT) || 3000;
 
 async function bootstrap() {
   try {
-    if (!process.env.JWT_SECRET?.trim()) {
-      logger.warn('JWT_SECRET not configured — using temporary fallback secret for local preview');
-      process.env.JWT_SECRET = 'ai-studio-dev-jwt-secret';
-    }
-    if (process.env.NODE_ENV === 'production') {
-      const missingProd = ['ENCRYPTION_KEY', 'RAZORPAY_WEBHOOK_SECRET'].filter((name) => !process.env[name]?.trim());
-      if (missingProd.length) {
-        logger.warn(`Production secrets missing (${missingProd.join(', ')}) — some features may be unavailable`);
-      } else if (!/^[a-f0-9]{64}$/i.test(process.env.ENCRYPTION_KEY!.trim())) {
-        logger.warn('ENCRYPTION_KEY should be 64 hex characters in production.');
-      }
-    }
+    // Fail closed on missing/weak secrets in production (audit C2/C3).
+    validateSecretsAtBoot();
     await connectDB();
     startWorker();
     app.listen(PORT, '0.0.0.0', () => {
