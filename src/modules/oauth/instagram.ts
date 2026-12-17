@@ -21,6 +21,8 @@ import {
   INSTAGRAM_REQUIRED_SCOPES,
 } from '../../config/instagram';
 import { getFrontendUrl } from '../../config/frontend';
+import { getJwtSecret, getEncryptionKey } from '../../config/secrets';
+import { OAUTH_NONCE_COOKIE, createOAuthNonce, setOAuthNonceCookie, clearOAuthNonceCookie, oauthNonceMatches } from '../../utils/oauthState';
 
 import { PLANS } from '../../config/plans';
 import { hasUnlimitedAccess } from '../../config/access';
@@ -35,7 +37,7 @@ const requireInstagramAccess = async (req: AuthRequest, res: Response, next: Nex
 // internal token to resolve the current user and membership rather than trusting state.
 async function getCallbackAccess(userId: string): Promise<AuthRequest> {
   const request: AuthRequest = {
-    headers: { authorization: `Bearer ${jwt.sign({ id: userId }, process.env.JWT_SECRET as string, { expiresIn: '1m' })}` },
+    headers: { authorization: `Bearer ${jwt.sign({ id: userId }, getJwtSecret(), { expiresIn: '1m' })}` },
   };
   let status = 403;
   let message = 'Access denied.';
@@ -84,11 +86,13 @@ function clearUserPostsCache(userId: string): void {
 }
 
 const ALGO = 'aes-256-gcm';
-const KEY = Buffer.from(process.env.ENCRYPTION_KEY || '0'.repeat(64), 'hex');
+// Resolved lazily per call (audit C3): no known fallback key, and a malformed
+// ENCRYPTION_KEY fails cleanly instead of producing a short buffer at import.
+const encryptionKey = () => getEncryptionKey();
 
 function encryptToken(token: string): string {
   const iv = crypto.randomBytes(16);
-  const cipher = crypto.createCipheriv(ALGO, KEY, iv);
+  const cipher = crypto.createCipheriv(ALGO, encryptionKey(), iv);
   let encrypted = cipher.update(token, 'utf8', 'hex');
   encrypted += cipher.final('hex');
   const authTag = cipher.getAuthTag().toString('hex');
@@ -99,7 +103,7 @@ export function decryptToken(encrypted: string): string {
   const [ivHex, authTagHex, data] = encrypted.split(':');
   const iv = Buffer.from(ivHex, 'hex');
   const authTag = Buffer.from(authTagHex, 'hex');
-  const decipher = crypto.createDecipheriv(ALGO, KEY, iv);
+  const decipher = crypto.createDecipheriv(ALGO, encryptionKey(), iv);
   decipher.setAuthTag(authTag);
   let decrypted = decipher.update(data, 'hex', 'utf8');
   decrypted += decipher.final('utf8');
@@ -116,10 +120,22 @@ async function subscribeInstagramWebhooks(instagramUserId: string, accessToken: 
   logger.info(`✅ Subscribed Instagram account ${instagramUserId} to comment, live-comment, story-reply, and message webhooks`);
 }
 
+const MOBILE_REDIRECT_HTTPS_HOSTS = new Set(
+  ['orangeflow.in', 'www.orangeflow.in', 'houseoforange.in', 'www.houseoforange.in',
+    ...(process.env.MOBILE_REDIRECT_ALLOWED_HOSTS || '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean)],
+);
+
+// Allowlist only (audit M7): the app scheme, our own https hosts, and Expo
+// dev schemes outside production. Never an arbitrary https URL.
 const isSafeMobileRedirect = (value: unknown): value is string => {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
-  return /^(orangecreator|exp|exps|https):\/\//i.test(trimmed) && !/[\r\n]/.test(trimmed);
+  if (/[\r\n]/.test(trimmed)) return false;
+  let url: URL;
+  try { url = new URL(trimmed); } catch { return false; }
+  if (url.protocol === 'orangecreator:') return true;
+  if ((url.protocol === 'exp:' || url.protocol === 'exps:') && process.env.NODE_ENV !== 'production') return true;
+  return url.protocol === 'https:' && MOBILE_REDIRECT_HTTPS_HOSTS.has(url.hostname.toLowerCase());
 };
 
 router.get('/login', authenticate, requireInstagramAccess, async (req: AuthRequest, res: Response): Promise<void> => {
@@ -134,6 +150,9 @@ router.get('/login', authenticate, requireInstagramAccess, async (req: AuthReque
   // prevent an account already at its limit from reconnecting an existing identity.
   const redirectUri = getInstagramCallbackUrl();
   logger.info('Starting Instagram OAuth flow', { redirectUri, hasMobileRedirect: Boolean(mobileRedirect) });
+  // Bind the flow to this browser (audit H4): nonce in state + HttpOnly cookie.
+  const nonce = createOAuthNonce();
+  setOAuthNonceCookie(res, OAUTH_NONCE_COOKIE.instagram, nonce);
   const authUrl = buildInstagramBusinessLoginUrl({
     clientId: getOrangeFlowInstagramAppId(),
     redirectUri,
@@ -143,9 +162,9 @@ router.get('/login', authenticate, requireInstagramAccess, async (req: AuthReque
         purpose: 'instagram_oauth',
         wasHouseOfOrange: req.user!.isHouseOfOrange === true,
         ...(mobileRedirect ? { mobileRedirect } : {}),
-        nonce: crypto.randomBytes(16).toString('hex'),
+        nonce,
       },
-      process.env.JWT_SECRET as string,
+      getJwtSecret(),
       { expiresIn: '10m' },
     ),
   });
@@ -204,8 +223,12 @@ router.get('/callback', async (req: Request, res: Response): Promise<void> => {
   let wasHouseOfOrange = false;
   let mobileRedirect: string | undefined;
   try {
-    const decoded = jwt.verify(state, process.env.JWT_SECRET as string) as { sub?: string; purpose?: string; wasHouseOfOrange?: boolean; mobileRedirect?: string };
+    const decoded = jwt.verify(state, getJwtSecret()) as { sub?: string; purpose?: string; wasHouseOfOrange?: boolean; mobileRedirect?: string; nonce?: string };
     if (decoded.purpose !== 'instagram_oauth' || !decoded.sub) throw new Error('Invalid OAuth state');
+    if (!oauthNonceMatches(req, OAUTH_NONCE_COOKIE.instagram, decoded.nonce)) {
+      throw new Error('OAuth state does not match this browser');
+    }
+    clearOAuthNonceCookie(res, OAUTH_NONCE_COOKIE.instagram);
     userId = decoded.sub;
     wasHouseOfOrange = decoded.wasHouseOfOrange === true;
     if (isSafeMobileRedirect(decoded.mobileRedirect)) {
@@ -328,7 +351,7 @@ router.get('/callback', async (req: Request, res: Response): Promise<void> => {
     res.redirect(302, `${frontendUrl}/creator`);
   } catch (error: any) {
     logger.error('Instagram OAuth callback error:', error);
-    res.status(error instanceof AppError ? error.statusCode : 400).send(`Authentication failed: ${error.message}`);
+    res.status(error instanceof AppError ? error.statusCode : 400).send(`Authentication failed: ${error instanceof AppError ? error.message : 'Please try connecting Instagram again.'}`);
   }
 });
 

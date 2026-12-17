@@ -6,6 +6,8 @@ import { BrandCampaign } from '../../models/BrandCampaign';
 import { Brand } from '../../models/Brand';
 import { AppError } from '../../middleware/errorHandler';
 import { callOraApi } from '../../services/oraClient';
+import { verifyRazorpaySignature } from '../../utils/razorpay';
+import { parseEscrowVerifyBody, isCapturedEscrowPayment } from './escrowVerify';
 
 const router = Router();
 router.use(authenticate, requireActiveSubscription, requireRole('brand', 'business', 'admin'));
@@ -118,7 +120,7 @@ router.post('/hiring/send-offer', async (req: AuthRequest, res: Response): Promi
   });
 
   const offerId = oraRes.data?.offerId || `offer_${crypto.randomBytes(6).toString('hex')}`;
-  const chatRoomId = oraRes.data?.chatRoomId || `room_${targetCampaign._id}_${creatorId}`;
+  const chatRoomId = oraRes.data?.chatRoomId || `room_${crypto.randomBytes(16).toString('hex')}`;
 
   const existingIndex = targetCampaign.executionItems.findIndex((item) => item.creatorId === String(creatorId));
   const nextItem = {
@@ -178,46 +180,75 @@ router.post('/hiring/direct-chat', async (req: AuthRequest, res: Response): Prom
   const { campaignId, creatorId, oraCreatorId, creatorName, creatorUsername } = req.body || {};
   if (!creatorId) throw new AppError('creatorId is required.', 400);
 
+  // Ownership first (audit H2): a supplied campaign must belong to this brand.
+  let campaign = campaignId
+    ? await BrandCampaign.findOne({ _id: campaignId, brandId: brand._id })
+    : await BrandCampaign.findOne({ brandId: brand._id }).sort({ createdAt: -1 });
+  if (campaignId && !campaign) throw new AppError('Campaign not found', 404);
+  if (!campaign) {
+    campaign = await BrandCampaign.create({
+      brandId: brand._id,
+      title: `Direct Chat — @${creatorUsername || creatorId}`,
+      brandName: brand.companyName,
+      collabType: 'paid',
+      description: `Direct creator chat with @${creatorUsername || creatorId}`,
+      budget: 0,
+      cashPayoutInr: 0,
+      requireAadhaarKyc: true,
+      legalAgreementRequired: true,
+      deliverables: [{ platform: 'Instagram', type: '1x Instagram Reel', count: 1 }],
+      status: 'ACTIVE',
+    });
+  }
+
   const oraRes = await callOraApi('POST', '/api/hiring/direct-chat', {
     creatorId: oraCreatorId || creatorId,
     brandId: brand._id.toString(),
     brandName: brand.companyName,
   });
 
-  const roomId = oraRes.data?.roomId || `room_${campaignId || brand._id}_${creatorId}`;
+  const existing = campaign.executionItems.find((i) => i.creatorId === String(creatorId));
+  const roomId = oraRes.data?.roomId || existing?.chatRoomId || `room_${crypto.randomBytes(16).toString('hex')}`;
 
-  if (campaignId) {
-    const campaign = await BrandCampaign.findOne({ _id: campaignId, brandId: brand._id });
-    if (campaign) {
-      const existing = campaign.executionItems.find((i) => i.creatorId === String(creatorId));
-      if (!existing) {
-        campaign.executionItems.push({
-          creatorId: String(creatorId),
-          oraCreatorId,
-          creatorName: creatorName || 'Creator',
-          creatorUsername: creatorUsername || 'creator',
-          aadhaarVerified: true,
-          chatRoomId: roomId,
-          deliverableType: '1x Instagram Reel',
-          payoutInr: campaign.cashPayoutInr || campaign.budget || 0,
-          status: 'offer_sent',
-          messages: [],
-        } as any);
-        await campaign.save();
-      } else if (!existing.chatRoomId) {
-        existing.chatRoomId = roomId;
-        await campaign.save();
-      }
-    }
+  if (!existing) {
+    campaign.executionItems.push({
+      creatorId: String(creatorId),
+      oraCreatorId,
+      creatorName: creatorName || 'Creator',
+      creatorUsername: creatorUsername || 'creator',
+      aadhaarVerified: true,
+      chatRoomId: roomId,
+      deliverableType: '1x Instagram Reel',
+      payoutInr: campaign.cashPayoutInr || campaign.budget || 0,
+      status: 'offer_sent',
+      messages: [],
+    } as any);
+    await campaign.save();
+  } else if (existing.chatRoomId !== roomId) {
+    existing.chatRoomId = roomId;
+    await campaign.save();
   }
 
   res.json({ success: true, data: { roomId, syncedWithOra: oraRes.ok } });
 });
 
+
+// A chat room is only accessible to the brand that owns the campaign holding
+// it (audit H2). Checked locally before any Ora proxy call.
+const requireOwnedChatRoom = async (brandId: unknown, roomId: string) => {
+  const campaign = await BrandCampaign.findOne({
+    brandId,
+    'executionItems.chatRoomId': roomId,
+  }).lean();
+  if (!campaign) throw new AppError('Chat room not found', 404);
+  return campaign;
+};
+
 // GET /api/brand-campaigns/chat/:roomId
 router.get('/chat/:roomId', async (req: AuthRequest, res: Response): Promise<void> => {
   const brand = await getOrCreateBrand(req);
   const roomId = String(req.params.roomId);
+  const campaign = await requireOwnedChatRoom(brand._id, roomId);
 
   const oraRes = await callOraApi('GET', `/api/chat/${encodeURIComponent(roomId)}`);
   if (oraRes.ok && Array.isArray(oraRes.data?.messages)) {
@@ -225,11 +256,7 @@ router.get('/chat/:roomId', async (req: AuthRequest, res: Response): Promise<voi
     return;
   }
 
-  const campaign = await BrandCampaign.findOne({
-    brandId: brand._id,
-    'executionItems.chatRoomId': roomId,
-  }).lean();
-  const item = campaign?.executionItems?.find((i) => i.chatRoomId === roomId);
+  const item = campaign.executionItems?.find((i) => i.chatRoomId === roomId);
   res.json({ success: true, data: { roomId, messages: item?.messages || [], source: 'local' } });
 });
 
@@ -239,6 +266,7 @@ router.post('/chat/:roomId', async (req: AuthRequest, res: Response): Promise<vo
   const roomId = String(req.params.roomId);
   const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
   if (!text) throw new AppError('Message text is required.', 400);
+  await requireOwnedChatRoom(brand._id, roomId);
 
   const oraRes = await callOraApi('POST', `/api/chat/${encodeURIComponent(roomId)}`, {
     sender: 'brand',
@@ -437,23 +465,16 @@ router.post('/:id/escrow/order', async (req: AuthRequest, res: Response): Promis
 
   const quote = computeHiringQuote(requestedBudget);
   const razorpay = getRazorpayClient();
-  let order: any = null;
-
-  if (razorpay) {
-    order = await razorpay.orders.create({
-      amount: quote.totalPayableInr * 100,
-      currency: 'INR',
-      receipt: `escrow_${campaign._id.toString().slice(-12)}`,
-      notes: { campaignId: campaign._id.toString(), type: 'enterprise_escrow' },
-    });
-  } else {
-    order = {
-      id: `order_escrow_${crypto.randomBytes(6).toString('hex')}`,
-      amount: quote.totalPayableInr * 100,
-      currency: 'INR',
-      simulated: true,
-    };
+  if (!razorpay) {
+    // Fail closed (audit M5): never fabricate a simulated escrow order.
+    throw new AppError('Payments are not configured. Escrow funding is unavailable.', 503);
   }
+  const order: any = await razorpay.orders.create({
+    amount: quote.totalPayableInr * 100,
+    currency: 'INR',
+    receipt: `escrow_${campaign._id.toString().slice(-12)}`,
+    notes: { campaignId: campaign._id.toString(), type: 'enterprise_escrow' },
+  });
 
   campaign.escrow.isEnterprise = true;
   campaign.escrow.quotedTotalInr = quote.totalPayableInr;
@@ -478,24 +499,61 @@ router.post('/:id/escrow/verify', async (req: AuthRequest, res: Response): Promi
   const campaign = await BrandCampaign.findOne({ _id: req.params.id, brandId: brand._id });
   if (!campaign) throw new AppError('Campaign not found', 404);
 
-  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
+  // Fail closed (audit C1): every field, the configured secret and a real
+  // captured Razorpay payment are required before escrow can be funded.
+  const fields = parseEscrowVerifyBody(req.body);
+  if (!fields) {
+    throw new AppError('razorpay_order_id, razorpay_payment_id and razorpay_signature are required.', 400);
+  }
   const secret = process.env.RAZORPAY_KEY_SECRET?.trim();
-  if (secret && razorpay_order_id && razorpay_payment_id && razorpay_signature) {
-    const expected = crypto
-      .createHmac('sha256', secret)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-      .digest('hex');
-    if (expected !== razorpay_signature) {
-      throw new AppError('Invalid Razorpay escrow signature.', 400);
-    }
+  const razorpay = getRazorpayClient();
+  if (!secret || !razorpay) {
+    throw new AppError('Payments are not configured. Escrow verification is unavailable.', 503);
+  }
+  if (!campaign.escrow.razorpayOrderId || fields.razorpay_order_id !== campaign.escrow.razorpayOrderId) {
+    throw new AppError('Razorpay order does not match this campaign escrow.', 400);
+  }
+  if (!verifyRazorpaySignature(fields.razorpay_order_id, fields.razorpay_payment_id, fields.razorpay_signature, secret)) {
+    throw new AppError('Invalid Razorpay escrow signature.', 400);
   }
 
-  campaign.escrow.fundedInr = campaign.escrow.quotedTotalInr || campaign.budget;
-  campaign.escrow.razorpayPaymentId = razorpay_payment_id || `pay_escrow_${Date.now()}`;
-  campaign.escrow.status = 'funded';
-  await campaign.save();
+  // Idempotent replay of the same verified payment.
+  if (campaign.escrow.status === 'funded' || campaign.escrow.status === 'partially_released' || campaign.escrow.status === 'settled') {
+    if (campaign.escrow.razorpayPaymentId === fields.razorpay_payment_id) {
+      res.json({ success: true, data: { campaign } });
+      return;
+    }
+    throw new AppError('Escrow is already funded.', 409);
+  }
 
-  res.json({ success: true, data: { campaign } });
+  const quotedTotalInr = campaign.escrow.quotedTotalInr || campaign.budget;
+  const payment = await (razorpay as any).payments.fetch(fields.razorpay_payment_id);
+  if (!isCapturedEscrowPayment(payment, fields.razorpay_order_id, quotedTotalInr)) {
+    throw new AppError('Escrow payment has not been captured for the quoted amount.', 402);
+  }
+
+  // Conditional update so concurrent verifies cannot double-fund.
+  const updated = await BrandCampaign.findOneAndUpdate(
+    { _id: campaign._id, brandId: brand._id, 'escrow.status': 'unfunded' },
+    {
+      $set: {
+        'escrow.fundedInr': quotedTotalInr,
+        'escrow.razorpayPaymentId': fields.razorpay_payment_id,
+        'escrow.status': 'funded',
+      },
+    },
+    { new: true },
+  );
+  if (!updated) {
+    const current = await BrandCampaign.findOne({ _id: campaign._id, brandId: brand._id });
+    if (current?.escrow.razorpayPaymentId === fields.razorpay_payment_id) {
+      res.json({ success: true, data: { campaign: current } });
+      return;
+    }
+    throw new AppError('Escrow is already funded.', 409);
+  }
+
+  res.json({ success: true, data: { campaign: updated } });
 });
 
 // POST /api/brand-campaigns/:id/execution/:itemId/brief
@@ -565,6 +623,12 @@ router.post('/:id/execution/:itemId/approve', async (req: AuthRequest, res: Resp
     (e) => String(e._id) === String(req.params.itemId) || e.creatorId === String(req.params.itemId)
   );
   if (!item) throw new AppError('Execution item not found.', 404);
+
+  // Idempotent replay (audit M3): approving twice must not double-release.
+  if (item.status === 'approved_live' && item.escrowReleasedAt) {
+    res.json({ success: true, data: { executionItem: item, escrow: campaign.escrow } });
+    return;
+  }
 
   item.status = 'approved_live';
   item.liveUrl = typeof req.body?.liveUrl === 'string' && req.body.liveUrl.trim() ? req.body.liveUrl.trim() : item.liveUrl;

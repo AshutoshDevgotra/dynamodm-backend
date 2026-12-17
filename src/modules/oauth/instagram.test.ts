@@ -33,18 +33,19 @@ function handler(path: string, method: string): any {
   return layer.route.stack[layer.route.stack.length - 1].handle;
 }
 function response(): any {
-  const res: any = { status: jest.fn(), send: jest.fn(), json: jest.fn(), redirect: jest.fn() };
+  const res: any = { status: jest.fn(), send: jest.fn(), json: jest.fn(), redirect: jest.fn(), cookie: jest.fn(), clearCookie: jest.fn() };
   res.status.mockReturnValue(res);
   return res;
 }
 function state(member = false): string {
-  return jwt.sign({ sub: userId, purpose: 'instagram_oauth', wasHouseOfOrange: member }, process.env.JWT_SECRET!);
+  return jwt.sign({ sub: userId, purpose: 'instagram_oauth', wasHouseOfOrange: member, nonce: 'test-nonce' }, process.env.JWT_SECRET!);
 }
 
 describe('Instagram OAuth and account selection', () => {
   beforeEach(() => {
     jest.resetAllMocks();
     process.env.JWT_SECRET = 'test-secret';
+    process.env.ENCRYPTION_KEY = 'a'.repeat(64);
     user = { id: userId, role: 'CREATOR', isHouseOfOrange: true };
     subscription = undefined;
     (authenticate as jest.Mock).mockImplementation(async (req, _res, next) => { req.user = user; next(); });
@@ -61,7 +62,7 @@ describe('Instagram OAuth and account selection', () => {
 
   it('rejects a sixth member account before modifying other users records', async () => {
     const res = response();
-    await handler('/callback', 'get')({ query: { code: 'code', state: state(true) } }, res);
+    await handler('/callback', 'get')({ query: { code: 'code', state: state(true) }, cookies: { ig_oauth_nonce: 'test-nonce' } }, res);
     expect(res.status).toHaveBeenCalledWith(403);
     expect(updateMany).not.toHaveBeenCalled();
     expect(updateAccount).not.toHaveBeenCalled();
@@ -70,7 +71,7 @@ describe('Instagram OAuth and account selection', () => {
   it('allows an already connected account to reconnect at the limit', async () => {
     findOne.mockResolvedValue({ isConnected: true });
     const res = response();
-    await handler('/callback', 'get')({ query: { code: 'code', state: state(true) } }, res);
+    await handler('/callback', 'get')({ query: { code: 'code', state: state(true) }, cookies: { ig_oauth_nonce: 'test-nonce' } }, res);
     expect(updateAccount).toHaveBeenCalled();
     expect(res.redirect).toHaveBeenCalled();
   });
@@ -79,7 +80,7 @@ describe('Instagram OAuth and account selection', () => {
     user.isHouseOfOrange = false;
     subscription = { status: 'active', features: { instagramAccountsLimit: 5 } };
     const res = response();
-    await handler('/callback', 'get')({ query: { code: 'code', state: state(true) } }, res);
+    await handler('/callback', 'get')({ query: { code: 'code', state: state(true) }, cookies: { ig_oauth_nonce: 'test-nonce' } }, res);
     expect(res.status).toHaveBeenCalledWith(403);
     expect(exchangeCodeForToken).not.toHaveBeenCalled();
     expect(updateMany).not.toHaveBeenCalled();
@@ -90,7 +91,7 @@ describe('Instagram OAuth and account selection', () => {
       .mockImplementationOnce(async (req, _res, next) => { req.user = user; next(); })
       .mockImplementationOnce(async (_req, res) => { res.status(401).json({ message: 'User suspended.' }); });
     const res = response();
-    await handler('/callback', 'get')({ query: { code: 'code', state: state(true) } }, res);
+    await handler('/callback', 'get')({ query: { code: 'code', state: state(true) }, cookies: { ig_oauth_nonce: 'test-nonce' } }, res);
     expect(res.status).toHaveBeenCalledWith(401);
     expect(updateMany).not.toHaveBeenCalled();
   });
@@ -99,16 +100,16 @@ describe('Instagram OAuth and account selection', () => {
     user.isHouseOfOrange = false;
     subscription = { status: 'trialing', plan: 'starter', features: { instagramAccountsLimit: 5 } };
     let res = response();
-    await handler('/callback', 'get')({ query: { code: 'code', state: state() } }, res);
+    await handler('/callback', 'get')({ query: { code: 'code', state: state() }, cookies: { ig_oauth_nonce: 'test-nonce' } }, res);
     expect(res.status).toHaveBeenCalledWith(403);
     user.role = 'ADMIN';
     res = response();
-    await handler('/callback', 'get')({ query: { code: 'code', state: state() } }, res);
+    await handler('/callback', 'get')({ query: { code: 'code', state: state() }, cookies: { ig_oauth_nonce: 'test-nonce' } }, res);
     expect(res.redirect).toHaveBeenCalled();
   });
 
   it('reports media API failures instead of returning an empty success', async () => {
-    const key = Buffer.from(process.env.ENCRYPTION_KEY || '0'.repeat(64), 'hex');
+    const key = Buffer.from(process.env.ENCRYPTION_KEY!, 'hex');
     const iv = crypto.randomBytes(16);
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
     const encrypted = cipher.update('token', 'utf8', 'hex') + cipher.final('hex');
@@ -127,5 +128,16 @@ describe('Instagram OAuth and account selection', () => {
     expect(getMedia).not.toHaveBeenCalled();
     await handler('/disconnect', 'delete')({ user: { id: userId }, query: { instagramAccountId: accountId } }, response());
     expect(updateAccount.mock.calls[0][0]).toEqual({ userId, isConnected: true, _id: accountId });
+  });
+
+  it('rejects a callback whose state nonce does not match the browser cookie', async () => {
+    const res = response();
+    await handler('/callback', 'get')(
+      { query: { code: 'code', state: state(true) }, cookies: { ig_oauth_nonce: 'attacker-nonce' } },
+      res,
+    );
+    expect(res.status).toHaveBeenCalledWith(401);
+    expect(exchangeCodeForToken).not.toHaveBeenCalled();
+    expect(updateAccount).not.toHaveBeenCalled();
   });
 });

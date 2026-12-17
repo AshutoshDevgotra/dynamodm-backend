@@ -9,6 +9,8 @@ import { CreatorPayoutRequest } from '../../models/CreatorPayoutRequest';
 import { CreatorAccount } from '../../models/CreatorAccount';
 import { CourseAsset, CourseAssetKind } from '../../models/CourseAsset';
 import { encryptSensitiveField } from '../../utils/secureField';
+import { verifyRazorpaySignature } from '../../utils/razorpay';
+import { signCourseLessonMedia, verifyAcademyMediaSignature } from '../../utils/academyMedia';
 import multer from 'multer';
 
 const router = Router();
@@ -55,7 +57,7 @@ router.get('/creator/courses', authenticate, requirePaidSubscription, async (req
   const courses = await Course.find({ creatorId: creator._id }).sort({ createdAt: -1 });
   const enrollmentCounts = await CoursePurchase.aggregate([{ $match: { creatorId: creator._id, status: 'CAPTURED' } }, { $group: { _id: '$courseId', count: { $sum: 1 } } }]);
   const counts = new Map(enrollmentCounts.map((item) => [String(item._id), item.count]));
-  res.json({ success: true, data: { courses: courses.map((course) => ({ ...course.toObject(), enrollmentCount: counts.get(String(course._id)) || 0 })) } });
+  res.json({ success: true, data: { courses: courses.map((course) => ({ ...signCourseLessonMedia(course.toObject()), enrollmentCount: counts.get(String(course._id)) || 0 })) } });
 });
 
 router.post('/creator/courses', authenticate, requirePaidSubscription, async (req: AuthRequest, res: Response) => {
@@ -66,7 +68,7 @@ router.post('/creator/courses', authenticate, requirePaidSubscription, async (re
   const baseSlug = slugify(title) || `course-${Date.now()}`;
   const slug = `${baseSlug}-${crypto.randomBytes(3).toString('hex')}`;
   const course = await Course.create({ creatorId: creator._id, title, slug, description: String(req.body?.description || '').trim(), category: String(req.body?.category || '').trim(), coverImage: String(req.body?.coverImage || '').trim(), priceInr, status: 'DRAFT' });
-  res.status(201).json({ success: true, data: { course } });
+  res.status(201).json({ success: true, data: { course: signCourseLessonMedia(course.toObject()) } });
 });
 
 router.put('/creator/courses/:id', authenticate, requirePaidSubscription, async (req: AuthRequest, res: Response) => {
@@ -83,7 +85,7 @@ router.put('/creator/courses/:id', authenticate, requirePaidSubscription, async 
   }
   Object.assign(course, updates);
   await course.save();
-  res.json({ success: true, data: { course } });
+  res.json({ success: true, data: { course: signCourseLessonMedia(course.toObject()) } });
 });
 
 router.delete('/creator/courses/:id', authenticate, requirePaidSubscription, async (req: AuthRequest, res: Response) => {
@@ -116,14 +118,14 @@ router.post('/creator/courses/:id/assets', authenticate, requirePaidSubscription
     if (lesson) lesson.videoUrl = assetUrl;
   }
   await course.save();
-  res.status(201).json({ success: true, data: { asset: { id: asset._id, url: assetUrl, kind: requestedKind }, course } });
+  res.status(201).json({ success: true, data: { asset: { id: asset._id, url: assetUrl, kind: requestedKind }, course: signCourseLessonMedia(course.toObject()) } });
 });
 
 router.post('/creator/courses/:id/publish', authenticate, requirePaidSubscription, async (req: AuthRequest, res: Response) => {
   const creator = await getCreator(req.user!.id);
   const course = await Course.findOneAndUpdate({ _id: req.params.id, creatorId: creator._id }, { status: 'PUBLISHED' }, { new: true });
   if (!course) throw new AppError('Course not found.', 404);
-  res.json({ success: true, data: { course } });
+  res.json({ success: true, data: { course: signCourseLessonMedia(course.toObject()) } });
 });
 
 router.post('/creator/courses/:id/lessons', authenticate, requirePaidSubscription, async (req: AuthRequest, res: Response) => {
@@ -134,7 +136,7 @@ router.post('/creator/courses/:id/lessons', authenticate, requirePaidSubscriptio
   if (title.length < 2) throw new AppError('Lesson title is required.', 400);
   course.lessons.push({ title, description: String(req.body?.description || '').trim(), videoUrl: String(req.body?.videoUrl || '').trim(), durationMinutes: Number(req.body?.durationMinutes) || 0, isPreview: Boolean(req.body?.isPreview), isPublished: Boolean(req.body?.isPublished), sortOrder: course.lessons.length } as any);
   await course.save();
-  res.status(201).json({ success: true, data: { course } });
+  res.status(201).json({ success: true, data: { course: signCourseLessonMedia(course.toObject()) } });
 });
 
 router.put('/creator/courses/:courseId/lessons/:lessonId', authenticate, requirePaidSubscription, async (req: AuthRequest, res: Response) => {
@@ -147,7 +149,7 @@ router.put('/creator/courses/:courseId/lessons/:lessonId', authenticate, require
   for (const key of ['isPreview', 'isPublished']) if (req.body?.[key] !== undefined) (lesson as any)[key] = Boolean(req.body[key]);
   if (!lesson.title || lesson.title.length < 2) throw new AppError('Lesson title is required.', 400);
   await course.save();
-  res.json({ success: true, data: { course } });
+  res.json({ success: true, data: { course: signCourseLessonMedia(course.toObject()) } });
 });
 
 router.delete('/creator/courses/:courseId/lessons/:lessonId', authenticate, requirePaidSubscription, async (req: AuthRequest, res: Response) => {
@@ -159,7 +161,7 @@ router.delete('/creator/courses/:courseId/lessons/:lessonId', authenticate, requ
   await CourseAsset.deleteMany({ courseId: course._id, lessonId: lesson._id });
   course.lessons.splice(course.lessons.indexOf(lesson), 1);
   await course.save();
-  res.json({ success: true, data: { course } });
+  res.json({ success: true, data: { course: signCourseLessonMedia(course.toObject()) } });
 });
 
 router.post('/creator/courses/:id/live', authenticate, requirePaidSubscription, async (req: AuthRequest, res: Response) => {
@@ -171,22 +173,68 @@ router.post('/creator/courses/:id/live', authenticate, requirePaidSubscription, 
   if (title.length < 2 || Number.isNaN(startsAt.getTime())) throw new AppError('Live session title and start time are required.', 400);
   course.liveSessions.push({ title, description: String(req.body?.description || '').trim(), startsAt, durationMinutes: Math.min(480, Math.max(15, Number(req.body?.durationMinutes) || 60)), roomUrl: String(req.body?.roomUrl || '').trim(), status: 'SCHEDULED' } as any);
   await course.save();
-  res.status(201).json({ success: true, data: { course } });
+  res.status(201).json({ success: true, data: { course: signCourseLessonMedia(course.toObject()) } });
 });
 
 // Public course discovery and content metadata
 router.get('/public/courses/:slug', async (req: Request, res: Response) => {
-  const course = await Course.findOne({ slug: req.params.slug, status: 'PUBLISHED' }).populate('creatorId', 'name igUsername profile');
+  const course = await Course.findOne({ slug: req.params.slug, status: 'PUBLISHED' }).populate('creatorId', 'name igUsername profile').lean();
   if (!course) throw new AppError('Course not found.', 404);
-  res.json({ success: true, data: { course } });
+  // Paid content stays paid (audit H1): only preview lessons keep their
+  // videoUrl in the public response; live-session room/replay URLs never do.
+  const publicCourse = {
+    ...course,
+    lessons: (course.lessons || []).map((lesson: any) => ({
+      ...lesson,
+      videoUrl: lesson.isPreview && lesson.isPublished ? lesson.videoUrl : undefined,
+    })),
+    liveSessions: (course.liveSessions || []).map((session: any) => ({
+      ...session,
+      roomUrl: undefined,
+      replayUrl: undefined,
+    })),
+  };
+  res.json({ success: true, data: { course: publicCourse } });
 });
 
-router.get('/media/:id', async (req: Request, res: Response) => {
+router.get('/media/:id', async (req: AuthRequest, res: Response) => {
   const asset = await CourseAsset.findById(req.params.id).select('+data');
   if (!asset) { res.status(404).json({ success: false, message: 'Academy media not found.' }); return; }
+
+  if (asset.kind === 'LESSON_VIDEO') {
+    // Lesson videos require entitlement (audit H1): a short-lived signed URL
+    // issued in an entitled course response, a preview lesson, or an
+    // authenticated enrolled student / course creator / academy admin.
+    const course = await Course.findById(asset.courseId).select('creatorId priceInr status lessons').lean();
+    const lesson = course?.lessons?.find((item: any) => String(item._id) === String(asset.lessonId));
+    const isPreview = Boolean(course?.status === 'PUBLISHED' && lesson?.isPreview && lesson?.isPublished);
+    const hasValidSignature = verifyAcademyMediaSignature(String(asset._id), req.query.exp, req.query.sig);
+    if (!isPreview && !hasValidSignature) {
+      let authenticated = false;
+      await authenticate(req, res, () => { authenticated = true; });
+      let entitled = false;
+      if (authenticated && course) {
+        if (isAcademyAdmin(req) || (course.priceInr === 0 && course.status === 'PUBLISHED')) {
+          entitled = true;
+        } else {
+          const creator = await CreatorAccount.findOne({ userId: req.user!.id }).select('_id').lean();
+          if (creator && String(creator._id) === String(course.creatorId)) {
+            entitled = true;
+          } else {
+            const purchase = await CoursePurchase.findOne({ courseId: course._id, studentId: req.user!.id, status: 'CAPTURED' }).select('_id').lean();
+            entitled = Boolean(purchase);
+          }
+        }
+      }
+      if (res.headersSent) return; // authenticate already sent 401
+      if (!entitled) { res.status(403).json({ success: false, message: 'Enroll in this course to access the lessons.' }); return; }
+    }
+    res.setHeader('Cache-Control', isPreview ? 'public, max-age=31536000, immutable' : 'private, no-store');
+  } else {
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  }
   res.setHeader('Content-Type', asset.mimeType);
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
   res.send(asset.data);
 });
 
@@ -207,8 +255,9 @@ router.post('/courses/:id/create-order', authenticate, async (req: AuthRequest, 
 router.post('/courses/verify', authenticate, async (req: AuthRequest, res: Response) => {
   const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
   if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) throw new AppError('Missing payment verification fields.', 400);
-  const expected = crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET || '').update(`${razorpay_order_id}|${razorpay_payment_id}`).digest('hex');
-  if (expected !== razorpay_signature) throw new AppError('Invalid payment signature.', 400);
+  const razorpaySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+  if (!razorpaySecret) throw new AppError('Razorpay is not configured.', 503);
+  if (!verifyRazorpaySignature(razorpay_order_id, razorpay_payment_id, razorpay_signature, razorpaySecret)) throw new AppError('Invalid payment signature.', 400);
   const purchase = await CoursePurchase.findOne({ razorpayOrderId: razorpay_order_id, studentId: req.user!.id });
   if (!purchase) throw new AppError('Course order not found.', 404);
   if (purchase.status === 'CAPTURED') { res.json({ success: true, data: { purchaseId: purchase._id } }); return; }
@@ -268,13 +317,17 @@ router.post('/creator/payouts/claim', authenticate, requirePaidSubscription, asy
 router.get('/student/enrollments', authenticate, async (req: AuthRequest, res: Response) => {
   if (isAcademyAdmin(req)) {
     const courses = await Course.find({}).populate('creatorId', 'name igUsername profile').sort({ createdAt: -1 });
-    res.json({ success: true, data: { isAcademyAdmin: true, enrollments: courses.map((course) => ({ _id: `admin-${course._id}`, courseId: course, adminAccess: true })) } });
+    res.json({ success: true, data: { isAcademyAdmin: true, enrollments: courses.map((course) => ({ _id: `admin-${course._id}`, courseId: signCourseLessonMedia(course.toObject()), adminAccess: true })) } });
     return;
   }
   const purchases = await CoursePurchase.find({ studentId: req.user!.id, status: 'CAPTURED' }).populate({ path: 'courseId', populate: { path: 'creatorId', select: 'name igUsername profile' } }).sort({ createdAt: -1 });
   const purchasedIds = new Set(purchases.map((purchase) => String((purchase.courseId as any)._id || purchase.courseId)));
   const freeCourses = await Course.find({ status: 'PUBLISHED', priceInr: 0, _id: { $nin: [...purchasedIds] } }).populate('creatorId', 'name igUsername profile').sort({ createdAt: -1 });
-  const freeEnrollments = freeCourses.map((course) => ({ _id: `free-${course._id}`, courseId: course, freeAccess: true }));
+  const freeEnrollments = freeCourses.map((course) => ({ _id: `free-${course._id}`, courseId: signCourseLessonMedia(course.toObject()), freeAccess: true }));
+  for (const purchase of purchases) {
+    const populated = purchase.courseId as any;
+    if (populated?.lessons) signCourseLessonMedia(populated);
+  }
   res.json({ success: true, data: { isAcademyAdmin: false, enrollments: [...purchases, ...freeEnrollments] } });
 });
 
@@ -287,7 +340,7 @@ router.get('/student/courses/:id', authenticate, async (req: AuthRequest, res: R
   }
   const course = await Course.findOne(isAcademyAdmin(req) ? { _id: req.params.id } : { _id: req.params.id, status: 'PUBLISHED' }).populate('creatorId', 'name igUsername profile');
   if (!course) throw new AppError('Course not found.', 404);
-  res.json({ success: true, data: { course } });
+  res.json({ success: true, data: { course: signCourseLessonMedia(course.toObject()) } });
 });
 
 export default router;

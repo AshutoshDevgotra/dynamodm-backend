@@ -22,14 +22,11 @@ import { Product } from '../../models/Product';
 import { Payment } from '../../models/Payment';
 import { Transaction } from '../../models/Transaction';
 import { generateToken, authenticate, AuthRequest } from '../../middleware/auth';
-import { authLimiter } from '../../middleware/rateLimiter';
+import { authLimiter, internalBridgeLimiter } from '../../middleware/rateLimiter';
+import { getJwtSecret } from '../../config/secrets';
+import { OAUTH_NONCE_COOKIE, createOAuthNonce, setOAuthNonceCookie, clearOAuthNonceCookie, oauthNonceMatches } from '../../utils/oauthState';
+import { logger } from '../../utils/logger';
 import { AppError } from '../../middleware/errorHandler';
-import {
-  buildInstagramBusinessLoginUrl,
-  getInstagramCallbackUrl,
-  getOrangeFlowInstagramAppId,
-  getOrangeFlowInstagramAppSecret,
-} from '../../config/instagram';
 import { getFrontendUrl } from '../../config/frontend';
 import { connectDB } from '../../config/database';
 import { sendOtpEmail } from '../../lib/email';
@@ -57,6 +54,12 @@ const normalizeRegistration = (body: Record<string, unknown>) => {
 const safeUser = (user: IUser) => ({ id: user._id, name: user.name, email: user.email, role: user.role, avatar: user.avatar, isHouseOfOrange: user.isHouseOfOrange });
 const createOtp = () => String(crypto.randomInt(100000, 1000000));
 const hashOtp = (otp: string) => crypto.createHash('sha256').update(otp).digest('hex');
+const otpHashMatches = (code: string, storedHash?: string): boolean => {
+  if (!storedHash) return false;
+  const a = Buffer.from(hashOtp(code));
+  const b = Buffer.from(storedHash);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
 
 const createSignupRecords = async (data: { name: string; email: string; password?: string; role: 'CREATOR' | 'BRAND'; googleId?: string; avatar?: string }) => {
   const user = await User.create({ ...data, isVerified: Boolean(data.googleId) });
@@ -132,7 +135,7 @@ router.post('/verify-email', authLimiter, async (req: Request, res: Response): P
   if (!email || !/^\d{6}$/.test(code)) throw new AppError('Email and a 6-digit code are required.', 400);
   const pending = await PendingSignup.findOne({ email }).select('+password +verificationCodeHash +verificationCodeExpiry');
   if (pending) {
-    if (pending.verificationCodeExpiry.getTime() < Date.now() || hashOtp(code) !== pending.verificationCodeHash) throw new AppError('Invalid or expired verification code.', 400);
+    if (pending.verificationCodeExpiry.getTime() < Date.now() || !otpHashMatches(code, pending.verificationCodeHash)) throw new AppError('Invalid or expired verification code.', 400);
     try {
       const user = await createSignupRecords({ name: pending.name, email: pending.email, password: pending.password, role: pending.role });
       await PendingSignup.deleteOne({ _id: pending._id });
@@ -145,7 +148,7 @@ router.post('/verify-email', authLimiter, async (req: Request, res: Response): P
     }
   }
   const user = await User.findOne({ email }).select('+verificationCodeHash +verificationCodeExpiry +password');
-  if (!user || !user.verificationCodeHash || !user.verificationCodeExpiry || user.verificationCodeExpiry.getTime() < Date.now() || hashOtp(code) !== user.verificationCodeHash) throw new AppError('Invalid or expired verification code.', 400);
+  if (!user || !user.verificationCodeHash || !user.verificationCodeExpiry || user.verificationCodeExpiry.getTime() < Date.now() || !otpHashMatches(code, user.verificationCodeHash)) throw new AppError('Invalid or expired verification code.', 400);
   user.isVerified = true;
   user.verificationCodeHash = undefined;
   user.verificationCodeExpiry = undefined;
@@ -223,7 +226,11 @@ router.get('/me', authenticate, async (req: AuthRequest, res: Response): Promise
 router.put('/me', authenticate, async (req: AuthRequest, res: Response): Promise<void> => {
   const updates: Record<string, string> = {};
   if (typeof req.body.name === 'string') updates.name = req.body.name.trim();
-  if (typeof req.body.avatar === 'string') updates.avatar = req.body.avatar;
+  if (typeof req.body.avatar === 'string') {
+    const avatar = req.body.avatar.trim();
+    if (avatar && !/^https?:\/\//i.test(avatar)) throw new AppError('Avatar must be an http(s) URL.', 400);
+    updates.avatar = avatar;
+  }
   const user = await User.findByIdAndUpdate(req.user!.id, updates, { new: true, runValidators: true });
   if (!user) throw new AppError('User not found.', 404);
   res.json({ success: true, data: { user: safeUser(user) } });
@@ -281,9 +288,11 @@ router.get('/google', (req: Request, res: Response): void => {
   const plan = typeof req.query.plan === 'string' ? req.query.plan : '';
   const requestedRedirect = typeof req.query.redirect === 'string' ? req.query.redirect : '';
   const safeRedirect = requestedRedirect.startsWith('/') && !requestedRedirect.startsWith('//') ? requestedRedirect : '';
+  const nonce = createOAuthNonce();
+  setOAuthNonceCookie(res, OAUTH_NONCE_COOKIE.google, nonce);
   const state = jwt.sign(
-    { purpose: 'google_oauth', nonce: crypto.randomBytes(16).toString('hex'), plan: plan || undefined, redirect: safeRedirect || undefined },
-    process.env.JWT_SECRET as string,
+    { purpose: 'google_oauth', nonce, plan: plan || undefined, redirect: safeRedirect || undefined },
+    getJwtSecret(),
     { expiresIn: '10m' },
   );
   const params = new URLSearchParams({ client_id: process.env.GOOGLE_CLIENT_ID as string, redirect_uri: googleCallbackUrl(), response_type: 'code', scope: 'profile email', access_type: 'offline', prompt: 'select_account', state });
@@ -293,6 +302,21 @@ router.get('/google', (req: Request, res: Response): void => {
 router.get('/google/callback', async (req: Request, res: Response): Promise<void> => {
   const { code, state: oauthState } = req.query as { code: string; state?: string };
   if (!code) throw new AppError('No authorization code received.', 400);
+
+  // Verify state and its browser binding before exchanging the code or
+  // creating/linking any account (audit H4).
+  let stateData: { purpose?: string; nonce?: string; plan?: string; redirect?: string };
+  try {
+    stateData = jwt.verify(oauthState || '', getJwtSecret()) as typeof stateData;
+    if (stateData.purpose !== 'google_oauth') throw new Error('Invalid OAuth state');
+  } catch {
+    throw new AppError('Invalid or expired OAuth state.', 401);
+  }
+  if (!oauthNonceMatches(req, OAUTH_NONCE_COOKIE.google, stateData.nonce)) {
+    throw new AppError('OAuth state does not match this browser.', 401);
+  }
+  clearOAuthNonceCookie(res, OAUTH_NONCE_COOKIE.google);
+
   const tokenRes = await fetch('https://oauth2.googleapis.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ code, client_id: process.env.GOOGLE_CLIENT_ID!, client_secret: process.env.GOOGLE_CLIENT_SECRET!, redirect_uri: googleCallbackUrl(), grant_type: 'authorization_code' }) });
   if (!tokenRes.ok) {
     const googleError = await tokenRes.text();
@@ -302,10 +326,21 @@ router.get('/google/callback', async (req: Request, res: Response): Promise<void
   const tokenData = await tokenRes.json() as { access_token: string };
   const profileRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', { headers: { Authorization: `Bearer ${tokenData.access_token}` } });
   if (!profileRes.ok) throw new AppError('Unable to load Google profile.', 401);
-  const profile = await profileRes.json() as { id: string; email: string; name: string; picture: string };
+  const profile = await profileRes.json() as { id: string; email: string; email_verified?: boolean; name: string; picture: string };
+  if (!profile.email) throw new AppError('Google profile has no email address.', 401);
   await connectDB();
-  const existingUser = await User.findOne({ $or: [{ googleId: profile.id }, { email: profile.email.toLowerCase() }] });
-  const user = existingUser || await createSignupRecords({ name: profile.name, email: profile.email.toLowerCase(), googleId: profile.id, avatar: profile.picture, role: 'CREATOR' });
+  const profileEmail = profile.email.toLowerCase();
+  const userByGoogleId = await User.findOne({ googleId: profile.id });
+  const userByEmail = userByGoogleId?.email === profileEmail ? userByGoogleId : await User.findOne({ email: profileEmail });
+  if (userByGoogleId && userByEmail && String(userByGoogleId._id) !== String(userByEmail._id)) {
+    throw new AppError('This Google account is linked to a different user.', 409);
+  }
+  // Never link/create by email unless Google says the email is verified.
+  if (!userByGoogleId && profile.email_verified !== true) {
+    throw new AppError('Your Google email address is not verified.', 401);
+  }
+  const existingUser = userByGoogleId || userByEmail;
+  const user = existingUser || await createSignupRecords({ name: profile.name, email: profileEmail, googleId: profile.id, avatar: profile.picture, role: 'CREATOR' });
   if (existingUser && (!existingUser.googleId || !existingUser.isVerified)) {
     existingUser.googleId = existingUser.googleId || profile.id;
     existingUser.isVerified = true;
@@ -318,14 +353,6 @@ router.get('/google/callback', async (req: Request, res: Response): Promise<void
   }
   const token = generateToken({ id: user._id.toString(), role: user.role, email: user.email });
   const clientUrl = getFrontendUrl();
-
-  let stateData: { purpose?: string; plan?: string; redirect?: string };
-  try {
-    stateData = jwt.verify(oauthState || '', process.env.JWT_SECRET as string) as typeof stateData;
-    if (stateData.purpose !== 'google_oauth') throw new Error('Invalid OAuth state');
-  } catch {
-    throw new AppError('Invalid or expired OAuth state.', 401);
-  }
 
   const requestedRedirect = stateData.redirect && stateData.redirect.startsWith('/') && !stateData.redirect.startsWith('//')
     ? stateData.redirect
@@ -341,61 +368,32 @@ router.get('/google/callback', async (req: Request, res: Response): Promise<void
   res.redirect(`${clientUrl}${destination}#${fragment}`);
 });
 
-router.get('/instagram', (req: Request, res: Response): void => {
-  const plan = typeof req.query.plan === 'string' ? req.query.plan : '';
-  const state = plan ? `placeholder|plan=${plan}` : 'placeholder';
-  res.redirect(buildInstagramBusinessLoginUrl({
-    clientId: getOrangeFlowInstagramAppId(),
-    redirectUri: getInstagramCallbackUrl(),
-    state,
-  }));
+// Legacy Instagram login used a static OAuth state and never created a
+// session; retired in favour of the authenticated /api/instagram/login flow
+// (audit H4).
+router.get('/instagram', (_req: Request, res: Response): void => {
+  res.status(410).json({ success: false, message: 'This Instagram login flow has been retired. Connect Instagram from your dashboard.' });
 });
 
-router.get('/instagram/callback', async (req: Request, res: Response): Promise<void> => {
-  const { code, state: oauthState } = req.query as { code: string; state?: string };
-  if (!code) throw new AppError('No authorization code received.', 400);
-
-  try {
-    const tokenRes = await fetch('https://api.instagram.com/oauth/access_token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        client_id: getOrangeFlowInstagramAppId(),
-        client_secret: getOrangeFlowInstagramAppSecret(),
-        grant_type: 'authorization_code',
-        redirect_uri: getInstagramCallbackUrl(),
-        code,
-      }).toString(),
-    });
-    if (!tokenRes.ok) throw new AppError('Instagram authentication failed.', 401);
-    const tokenData = await tokenRes.json() as { access_token: string; user_id: string };
-    const clientUrl = getFrontendUrl();
-
-    let planRedirect = '';
-    try {
-      const stateParts = oauthState?.split('|');
-      if (stateParts && stateParts.length > 1) {
-        planRedirect = `&${stateParts[1]}`;
-      }
-    } catch {}
-
-    res.redirect(`${clientUrl}/dashboard?connected=${tokenData.user_id}${planRedirect}`);
-  } catch (error: any) {
-    throw new AppError(error.message || 'Instagram authentication failed.', 401);
-  }
+router.get('/instagram/callback', (_req: Request, res: Response): void => {
+  res.status(410).json({ success: false, message: 'This Instagram login flow has been retired. Connect Instagram from your dashboard.' });
 });
 
 /**
  * Server-to-server SSO bridge for Orange Creator (mobile-authenticated creators).
  * Exchanges a trusted Orange Creator user identity for an Orange Flow JWT.
  */
-router.post('/internal-bridge', async (req: Request, res: Response): Promise<void> => {
+router.post('/internal-bridge', internalBridgeLimiter, async (req: Request, res: Response): Promise<void> => {
   const configuredSecret =
     process.env.ORANGEFLOW_INTERNAL_SECRET?.trim() ||
     process.env.INTERNAL_SERVICE_SECRET?.trim() ||
     '';
-  if (!configuredSecret) {
+  if (!configuredSecret || (process.env.NODE_ENV === 'production' && configuredSecret.length < 32)) {
     throw new AppError('Internal bridge secret is not configured on Orange Flow.', 503);
+  }
+  const allowedIps = (process.env.INTERNAL_BRIDGE_ALLOWED_IPS || '').split(',').map((ip) => ip.trim()).filter(Boolean);
+  if (allowedIps.length && !allowedIps.includes(req.ip || '')) {
+    throw new AppError('Internal bridge is not available from this address.', 403);
   }
 
   const providedSecret = typeof req.headers['x-service-secret'] === 'string'
@@ -440,11 +438,20 @@ router.post('/internal-bridge', async (req: Request, res: Response): Promise<voi
     }
   }
 
+  // The bridge is for mobile-authenticated creators only (audit H3): never
+  // mint tokens for privileged or brand accounts through it.
+  if (user.role?.toUpperCase() !== 'CREATOR' || isAdminEmail(user.email)) {
+    logger.warn('Internal bridge refused token for non-creator account', { userId: user._id.toString(), role: user.role });
+    throw new AppError('Internal bridge can only sign in creator accounts.', 403);
+  }
+  if (!user.isActive) throw new AppError('Account suspended. Contact support.', 403);
+
   const token = generateToken({
     id: user._id.toString(),
     role: user.role,
     email: user.email,
   });
+  logger.info('Internal bridge issued token', { userId: user._id.toString() });
 
   res.json({
     success: true,
