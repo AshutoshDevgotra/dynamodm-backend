@@ -14,7 +14,7 @@ import { CheckoutPlan, PLANS, paidPlans } from '../../config/plans';
 import { addOneMonth, addOneYear, verifyRazorpaySignature } from '../../utils/razorpay';
 import { getCampaignOfferPrice, SERVER_CAMPAIGN } from '../../config/campaign';
 import { createRazorpayPlan, createRazorpaySubscription } from '../../services/razorpaySubscriptions';
-import { sendSubscriptionSuccessEmail } from '../../lib/subscription-email';
+import { sendAdminSubscriptionAlertEmail, sendSubscriptionSuccessEmail } from '../../lib/subscription-email';
 
 const router = Router();
 
@@ -186,13 +186,25 @@ router.post('/verify-subscription', authenticate, async (req: AuthRequest, res: 
   try {
     const user = await User.findById(req.user!.id);
     if (user && subscription.trialEnd) {
+      const nextBillingDate = subscription.trialEnd.toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' });
       await sendSubscriptionSuccessEmail({
         to: user.email,
         name: user.name,
         plan: PLANS.starter.publicName,
         dmLimit: PLANS.starter.dmsLimit,
         amount: PLANS.starter.monthlyPriceInr as number,
-        nextBillingDate: subscription.trialEnd.toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' }),
+        nextBillingDate,
+      });
+      await sendAdminSubscriptionAlertEmail({
+        customerName: user.name,
+        customerEmail: user.email,
+        plan: PLANS.starter.publicName,
+        status: subscription.status,
+        amount: 99,
+        paymentId: razorpay_payment_id,
+        subscriptionId: razorpay_subscription_id,
+        nextBillingDate,
+        source: 'verify-subscription',
       });
     }
   } catch (emailError) {
@@ -321,6 +333,15 @@ router.post('/verify', authenticate, async (req: AuthRequest, res: Response): Pr
         amount: PLANS[plan].monthlyPriceInr as number,
         nextBillingDate: subscription.currentPeriodEnd.toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' }),
       });
+      await sendAdminSubscriptionAlertEmail({
+        customerName: user.name,
+        customerEmail: user.email,
+        plan: planName,
+        status: subscription.status || 'active',
+        amount: PLANS[plan].monthlyPriceInr as number,
+        nextBillingDate: subscription.currentPeriodEnd.toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' }),
+        source: 'verify-order',
+      });
     }
   } catch (emailError) {
     logger.error('Failed to send subscription success email', emailError);
@@ -376,6 +397,15 @@ router.post('/webhook', async (req: Request, res: Response): Promise<void> => {
               amount: PLANS[plan].monthlyPriceInr as number,
               nextBillingDate: subscription.currentPeriodEnd.toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' }),
             });
+      await sendAdminSubscriptionAlertEmail({
+        customerName: user.name,
+        customerEmail: user.email,
+        plan: planName,
+        status: subscription.status || 'active',
+        amount: PLANS[plan].monthlyPriceInr as number,
+        nextBillingDate: subscription.currentPeriodEnd.toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' }),
+        source: 'razorpay-webhook',
+      });
           }
         } catch (emailError) {
           logger.error('Failed to send subscription success email', emailError);
