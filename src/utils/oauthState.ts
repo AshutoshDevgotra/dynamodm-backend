@@ -21,26 +21,36 @@ export const OAUTH_NONCE_COOKIE = {
 
 const COOKIE_MAX_AGE_MS = 10 * 60 * 1000;
 
+function getOAuthCookieDomain(): string | undefined {
+  const configured = process.env.OAUTH_COOKIE_DOMAIN?.trim();
+  if (configured) return configured;
+  return process.env.NODE_ENV === 'production' ? '.orangeflow.in' : undefined;
+}
+
 export function createOAuthNonce(): string {
   return crypto.randomBytes(16).toString('hex');
 }
 
 export function setOAuthNonceCookie(res: Response, name: string, nonce: string): void {
+  const domain = getOAuthCookieDomain();
   res.cookie(name, nonce, {
     httpOnly: true,
     sameSite: 'lax',
     secure: process.env.NODE_ENV === 'production',
     maxAge: COOKIE_MAX_AGE_MS,
     path: '/api',
+    ...(domain ? { domain } : {}),
   });
 }
 
 export function clearOAuthNonceCookie(res: Response, name: string): void {
+  const domain = getOAuthCookieDomain();
   res.clearCookie(name, {
     httpOnly: true,
     sameSite: 'lax',
     secure: process.env.NODE_ENV === 'production',
     path: '/api',
+    ...(domain ? { domain } : {}),
   });
 }
 
