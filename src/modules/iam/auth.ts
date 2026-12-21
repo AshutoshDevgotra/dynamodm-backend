@@ -61,9 +61,24 @@ const otpHashMatches = (code: string, storedHash?: string): boolean => {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 };
 
+const createTrialDates = () => {
+  const now = new Date();
+  const trialEnd = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+  return { now, trialEnd };
+};
+
 const createSignupRecords = async (data: { name: string; email: string; password?: string; role: 'CREATOR' | 'BRAND'; googleId?: string; avatar?: string }) => {
   const user = await User.create({ ...data, isVerified: Boolean(data.googleId) });
-  await Subscription.create({ userId: user._id, plan: 'free' });
+  const { now, trialEnd } = createTrialDates();
+  await Subscription.create({
+    userId: user._id,
+    plan: 'free',
+    status: 'trialing',
+    startedAt: now,
+    trialEnd,
+    currentPeriodStart: now,
+    currentPeriodEnd: trialEnd,
+  });
   if (data.role === 'BRAND') {
     const domain = data.email.split('@')[1];
     await Brand.create({
@@ -430,11 +445,29 @@ router.post('/internal-bridge', internalBridgeLimiter, async (req: Request, res:
       isVerified: true,
       isActive: true,
     });
-    await Subscription.create({ userId: user._id, plan: 'free', status: 'active' });
+    const { now, trialEnd } = createTrialDates();
+    await Subscription.create({
+      userId: user._id,
+      plan: 'free',
+      status: 'trialing',
+      startedAt: now,
+      trialEnd,
+      currentPeriodStart: now,
+      currentPeriodEnd: trialEnd,
+    });
   } else {
     const existingSub = await Subscription.findOne({ userId: user._id });
     if (!existingSub) {
-      await Subscription.create({ userId: user._id, plan: 'free', status: 'active' });
+      const { now, trialEnd } = createTrialDates();
+      await Subscription.create({
+        userId: user._id,
+        plan: 'free',
+        status: 'trialing',
+        startedAt: now,
+        trialEnd,
+        currentPeriodStart: now,
+        currentPeriodEnd: trialEnd,
+      });
     }
   }
 

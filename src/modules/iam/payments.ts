@@ -131,8 +131,8 @@ router.get('/plans', (_req: Request, res: Response): void => {
     success: true,
     data: {
       plans: [
-        { ...planDetails('free', 'Starter'), publicName: 'Starter', description: 'Forever free for creators getting started.' },
-        { ...planDetails('starter', 'Creator'), publicName: 'Creator', description: '₹0 for the first month, then ₹99/month.', mandateRequired: true },
+        { ...planDetails('free', '7-Day Trial'), publicName: '7-Day Trial', description: 'Try OrangeFlow free for 7 days — no free-forever plan.' },
+        { ...planDetails('starter', 'Basic'), publicName: 'Basic', description: '₹99 for the first month, then ₹499/month.', mandateRequired: true },
         { id: 'enterprise', name: 'Pro', publicName: 'Pro', price: null, currency: 'INR', interval: 'month', description: 'Tailored solutions for growing teams.', limits: { automations: -1, leads: -1, dms: -1, instagramAccounts: 5, analyticsRetentionDays: 365 }, features: ['Up to 5 Instagram accounts', 'Custom landing pages', 'Dedicated Growth Manager', 'Dedicated Ads Manager', 'Dedicated WhatsApp support'], selfServeCheckout: false },
       ],
     },
@@ -147,12 +147,12 @@ router.post('/plans/create', authenticate, requireRole('admin'), async (req: Aut
   res.status(201).json({ success: true, data: { planId, razorpayPlanId: plan.id, message: 'Store this Razorpay plan ID as RAZORPAY_CREATOR_SUBSCRIPTION_PLAN_ID when using the Creator plan.' } });
 });
 
-// POST /api/payments/create-subscription — ₹1 authorization + one-month trial, then ₹99/month.
+// POST /api/payments/create-subscription — ₹99 first month, then ₹499/month.
 router.post('/create-subscription', authenticate, async (req: AuthRequest, res: Response): Promise<void> => {
   const existing = await Subscription.findOne({ userId: req.user!.id, status: { $in: ['trialing', 'active'] }, razorpaySubscriptionId: { $exists: true } });
-  if (existing?.razorpaySubscriptionId && existing.status === 'active') throw new AppError('A Creator subscription is already active.', 409);
+  if (existing?.razorpaySubscriptionId && existing.status === 'active') throw new AppError('A Basic subscription is already active.', 409);
   if (existing?.razorpaySubscriptionId && existing.status === 'trialing') {
-    res.json({ success: true, data: { subscriptionId: existing.razorpaySubscriptionId, keyId: process.env.RAZORPAY_KEY_ID, planName: 'Creator', recurringAmountInr: 99, authorizationAmountInr: 1, trialEnd: existing.trialEnd } });
+    res.json({ success: true, data: { subscriptionId: existing.razorpaySubscriptionId, keyId: process.env.RAZORPAY_KEY_ID, planName: 'Basic', recurringAmountInr: 499, authorizationAmountInr: 99, trialEnd: existing.trialEnd } });
     return;
   }
   const createdAt = new Date();
@@ -162,15 +162,15 @@ router.post('/create-subscription', authenticate, async (req: AuthRequest, res: 
   try {
     razorpaySubscription = await createRazorpaySubscription({
       planId: getCreatorSubscriptionPlanId(), endAt, quantity: 1, startAt,
-      addons: [{ item: { name: 'Creator subscription authorization', amount: 100, currency: 'INR', description: 'One-time authorization payment for the free first month' } }],
-      notes: { userId: req.user!.id, plan: 'starter', trialEnd: startAt.toISOString(), recurringAmountInr: '99' },
+      addons: [{ item: { name: 'Basic plan — first month', amount: 9900, currency: 'INR', description: '₹99 introductory first month, then ₹499/month' } }],
+      notes: { userId: req.user!.id, plan: 'starter', trialEnd: startAt.toISOString(), introAmountInr: '99', recurringAmountInr: '499' },
     });
   } catch (error: any) {
     const errMsg = error?.error?.description || error?.message || 'Razorpay subscription creation failed';
     logger.error(`Razorpay subscription creation error: ${errMsg}`, error?.error);
     throw new AppError(`Subscription setup failed: ${errMsg}`, 502);
   }
-  res.json({ success: true, data: { subscriptionId: razorpaySubscription.id, keyId: process.env.RAZORPAY_KEY_ID, planName: 'Creator', recurringAmountInr: 99, authorizationAmountInr: 1, trialEnd: startAt.toISOString() } });
+  res.json({ success: true, data: { subscriptionId: razorpaySubscription.id, keyId: process.env.RAZORPAY_KEY_ID, planName: 'Basic', recurringAmountInr: 499, authorizationAmountInr: 99, trialEnd: startAt.toISOString() } });
 });
 
 // POST /api/payments/verify-subscription
