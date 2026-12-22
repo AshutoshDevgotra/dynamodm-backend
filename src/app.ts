@@ -25,6 +25,7 @@ import aiMatchingRoutes from './modules/campaigns/aiMatching';
 import brandCampaignsRoutes from './modules/campaigns/brandCampaigns';
 import paymentRoutes from './modules/payments/razorpay';
 import academyRoutes from './modules/academy/academy';
+import knowledgeBaseRoutes from './modules/ai/knowledgeBase';
 import { CANONICAL_FRONTEND_URL } from './config/frontend';
 
 const app = express();
@@ -104,6 +105,7 @@ app.use('/api/discovery', aiMatchingRoutes); // Merges routes
 app.use('/api/brand-campaigns', brandCampaignsRoutes);
 app.use('/api/payments', paymentRoutes);
 app.use('/api/academy', academyRoutes);
+app.use('/api/knowledge-base', knowledgeBaseRoutes);
 
 // ─── Error Handling ────────────────────────────────────────────────────────────
 app.use(notFound);

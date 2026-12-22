@@ -5,7 +5,8 @@ export type DMStatus = 'queued' | 'sent' | 'failed' | 'skipped_cooldown' | 'skip
 export interface IDMLog extends Document {
   creatorId: mongoose.Types.ObjectId;
   leadId?: mongoose.Types.ObjectId;
-  automationRuleId: mongoose.Types.ObjectId;
+  automationRuleId?: mongoose.Types.ObjectId;
+  source?: 'rule' | 'ai_agent';
   instagramUserId: string;
   instagramUsername?: string;
   messageText: string;
@@ -22,7 +23,8 @@ const DMLogSchema = new Schema<IDMLog>(
   {
     creatorId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     leadId: { type: Schema.Types.ObjectId, ref: 'Lead' },
-    automationRuleId: { type: Schema.Types.ObjectId, ref: 'AutomationRule', required: true },
+    automationRuleId: { type: Schema.Types.ObjectId, ref: 'AutomationRule', required: false },
+    source: { type: String, enum: ['rule', 'ai_agent'], default: 'rule' },
     instagramUserId: { type: String, required: true },
     instagramUsername: { type: String },
     messageText: { type: String, required: true },

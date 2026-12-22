@@ -27,23 +27,34 @@ export async function sendInstagramDM(data: DMJobData): Promise<void> {
     messagePreview: message.slice(0, 100),
   });
 
-  // Find the automation to get the correct Instagram account
-  const automation = await Automation.findById(automationRuleId).select('instagramAccountId instagramUserId');
-  if (!automation?.instagramAccountId) {
-    logger.error(`❌ Automation ${automationRuleId} has no Instagram account binding`);
-    throw new Error('Automation not bound to an Instagram account.');
+  // Resolve the Instagram account: for AI agent fallback replies there is no
+  // AutomationRule document, so look up the creator's connected account directly.
+  const isAiAgentReply = automationRuleId === 'ai_agent';
+  let account: any = null;
+  if (isAiAgentReply) {
+    account = await CreatorAccount.findOne({
+      userId: creatorId,
+      isConnected: true,
+      ...(igUserId ? { igUserId } : {}),
+    }).select('+igAccessToken');
+  } else {
+    const automation = await Automation.findById(automationRuleId).select('instagramAccountId instagramUserId');
+    if (!automation?.instagramAccountId) {
+      logger.error(`❌ Automation ${automationRuleId} has no Instagram account binding`);
+      throw new Error('Automation not bound to an Instagram account.');
+    }
+
+    // Use the automation's specific Instagram account, not just any connected account
+    account = await CreatorAccount.findOne({
+      _id: automation.instagramAccountId,
+      userId: creatorId,
+      isConnected: true,
+      igUserId: automation.instagramUserId || igUserId,
+    }).select('+igAccessToken');
   }
 
-  // Use the automation's specific Instagram account, not just any connected account
-  const account = await CreatorAccount.findOne({ 
-    _id: automation.instagramAccountId,
-    userId: creatorId, 
-    isConnected: true,
-    igUserId: automation.instagramUserId || igUserId
-  }).select('+igAccessToken');
-  
   if (!account?.igAccessToken || !(account.igUserId || igUserId)) {
-    logger.error(`❌ Instagram account ${automation.instagramAccountId} not found or not connected for creator ${creatorId}`);
+    logger.error(`❌ Instagram account not found or not connected for creator ${creatorId}`);
     const reconnectError = new Error('Automation Instagram account not connected or token missing.');
     (reconnectError as any).requiresReconnect = true;
     throw reconnectError;
@@ -108,12 +119,14 @@ export async function sendInstagramDM(data: DMJobData): Promise<void> {
     logger.info(`✅ DM sent successfully to ${recipientId}`);
 
     await DMLog.findByIdAndUpdate(dmLogId, { status: 'sent', sentAt: new Date() });
-    await Automation.findByIdAndUpdate(automationRuleId, { $inc: { 'stats.dmSentCount': 1 } });
+    if (!isAiAgentReply) {
+      await Automation.findByIdAndUpdate(automationRuleId, { $inc: { 'stats.dmSentCount': 1 } });
+    }
 
     await AnalyticsEvent.create({
       creatorId, eventType: 'dm_sent',
-      automationRuleId,
-      metadata: { recipientId },
+      ...(isAiAgentReply ? {} : { automationRuleId }),
+      metadata: { recipientId, ...(isAiAgentReply ? { source: 'ai_agent' } : {}) },
       timestamp: new Date(),
     });
 

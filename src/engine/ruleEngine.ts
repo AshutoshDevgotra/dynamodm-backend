@@ -4,6 +4,8 @@ import { Lead } from '../models/Lead';
 import { DMLog } from '../models/DMLog';
 import { AnalyticsEvent } from '../models/AnalyticsEvent';
 import { DMJob } from '../models/DMJob';
+import { KnowledgeBase } from '../models/KnowledgeBase';
+import { runKnowledgeBaseAgent } from '../services/aiAgent';
 import { logger } from '../utils/logger';
 import { decryptToken } from '../modules/oauth/instagram';
 import { checkFollowerRelationship, publicReplyToComment } from '../lib/instagram';
@@ -619,11 +621,13 @@ async function handleDM(creatorId: string, igUserId: string, msg: DMMessage, enc
   const rules = await Automation.find({ creatorId, instagramUserId: igUserId, isActive: true, 'trigger.type': 'DM' });
   logger.info(`🔍 Found ${rules.length} active DM automation(s) for creator ${creatorId}`);
 
+  let matchedRule = false;
   for (const rule of rules) {
     if (!matchesKeyword(messageText, rule.trigger.keywords)) {
       logger.info(`⏭️ Skipping rule ${rule._id} — keyword not matched`);
       continue;
     }
+    matchedRule = true;
 
       const recentDM = await DMLog.exists({
         creatorId,
@@ -699,5 +703,71 @@ async function handleDM(creatorId: string, igUserId: string, msg: DMMessage, enc
       metadata: { keywords: rule.trigger.keywords, messageText },
       timestamp: new Date(),
     });
+  }
+
+  // AI Knowledge Base Fallback: only runs when NO keyword rule matched AND aiReplyEnabled === true
+  if (!matchedRule && messageText.trim()) {
+    const kb = await KnowledgeBase.findOne({ userId: creatorId, aiReplyEnabled: true }).lean();
+    if (!kb) return;
+
+    const recentLogs = await DMLog.find({
+      creatorId,
+      instagramUserId: fromId,
+      status: { $in: ['queued', 'sent'] },
+    })
+      .sort({ createdAt: -1 })
+      .limit(8)
+      .select('messageText source')
+      .lean();
+
+    const history = recentLogs.reverse().map((log) => ({
+      role: 'assistant' as const,
+      text: log.messageText,
+    }));
+
+    const aiResult = await runKnowledgeBaseAgent({
+      systemPrompt: kb.systemPrompt,
+      facts: kb.facts || [],
+      products: kb.products || [],
+      history,
+      message: messageText,
+    });
+
+    if (!aiResult.replyText || aiResult.provider === 'none') return;
+
+    const buttons = aiResult.matchedProductUrl
+      ? [
+          {
+            type: 'web_url' as const,
+            title: (aiResult.matchedProductTitle || 'View Product').trim().slice(0, 20),
+            url: aiResult.matchedProductUrl,
+          },
+        ]
+      : undefined;
+
+    const dmLog = await DMLog.create({
+      creatorId,
+      source: 'ai_agent',
+      instagramUserId: fromId,
+      instagramUsername: 'Unknown',
+      messageText: aiResult.replyText,
+      status: 'queued',
+    });
+
+    const jobId = crypto.createHash('sha256').update(`${creatorId}:ai_agent:${messageId}`).digest('hex');
+    await DMJob.create({
+      jobId,
+      dmLogId: dmLog._id.toString(),
+      creatorId,
+      igUserId,
+      recipientId: fromId,
+      message: aiResult.replyText,
+      buttons,
+      automationRuleId: 'ai_agent',
+      nextAttemptAt: new Date(),
+    });
+
+    await DMLog.findByIdAndUpdate(dmLog._id, { jobId });
+    logger.info(`🤖 AI Agent (${aiResult.provider}) reply queued for ${fromId}${aiResult.matchedProductUrl ? ` with product button` : ''}`);
   }
 }
