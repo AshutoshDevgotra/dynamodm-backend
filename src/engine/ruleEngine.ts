@@ -49,6 +49,16 @@ export function extractStoryReplyId(message?: DMMessage['message']): string | un
 
 type FollowButton = { type: 'web_url' | 'postback'; title: string; url?: string; payload?: string };
 
+export const FOLLOW_PROMPT_MESSAGE = 'Please follow us first, then tap "Already followed" and we will send your link. 🙏';
+export const FOLLOW_RETRY_MESSAGE = "We can't see your follow yet — it can take a moment to update. Please follow us, then tap 'Already followed' again.";
+
+/** Follow gate decision: resource is delivered only when no gate, or follow is verified. Missing token = fail closed. */
+export function followGateAllowsDelivery(input: { hasFollowStep: boolean; hasAccessToken: boolean; followsCreator?: boolean }): boolean {
+  if (!input.hasFollowStep) return true;
+  if (!input.hasAccessToken) return false;
+  return input.followsCreator === true;
+}
+
 function followButtons(ruleId: string, igUsername: string): FollowButton[] {
   return [
     { type: 'web_url', title: 'Follow us', url: `https://www.instagram.com/${igUsername}/` },
@@ -275,25 +285,28 @@ async function handleComment(creatorId: string, igUserId: string, comment: Comme
       continue;
     }
 
-    if (followStep && encryptedAccessToken) {
-      const followsCreator = await checkFollowerRelationship(igUserId, comment.from.id, decryptToken(encryptedAccessToken));
-      if (!followsCreator) {
-        // Send follow request reminder (but don't skip the main DM)
+    if (followStep) {
+      const followsCreator = encryptedAccessToken
+        ? await checkFollowerRelationship(igUserId, comment.from.id, decryptToken(encryptedAccessToken))
+        : false;
+      if (!followGateAllowsDelivery({ hasFollowStep: true, hasAccessToken: Boolean(encryptedAccessToken), followsCreator })) {
+        // Gate: queue ONLY the follow prompt. The resource DM is delivered
+        // from handleFollowPostback after follow status is re-verified.
         await queueCommentDM({
           creatorId,
           igUserId,
           recipientId: comment.from.id,
           commentId: eventTriggerType === 'STORY_REPLY' ? undefined : comment.id,
           rule,
-          message: 'Please follow us! 🙏',
+          message: FOLLOW_PROMPT_MESSAGE,
           username: comment.from.username,
           commentText: comment.text,
           postId: comment.media?.id,
           jobId: `${jobId}:follow-request`,
           buttons: igUsername ? followButtons(rule._id.toString(), igUsername) : undefined,
         });
-        logger.info(`Follow First reminder sent to ${comment.from.id}, main DM will follow`);
-        // No continue here - main DM will be sent below
+        logger.info(`Follow gate: prompt sent to ${comment.from.id}; resource withheld until follow is verified`);
+        continue;
       }
     }
 
@@ -506,6 +519,23 @@ async function handleFollowPostback(
     const sendDmStep = rule.flow.find((step) => step.type === 'SEND_DM' && step.role !== 'PRE_DM');
     if (!sendDmStep?.content) return;
 
+    const openingFollowStep = rule.flow.find((step) => step.type === 'CHECK_FOLLOW');
+    if (openingFollowStep) {
+      const followsCreator = encryptedAccessToken
+        ? await checkFollowerRelationship(igUserId, msg.sender.id, decryptToken(encryptedAccessToken))
+        : false;
+      if (!followGateAllowsDelivery({ hasFollowStep: true, hasAccessToken: Boolean(encryptedAccessToken), followsCreator })) {
+        await queueCommentDM({
+          creatorId, igUserId, recipientId: msg.sender.id, rule,
+          message: FOLLOW_PROMPT_MESSAGE, commentText: msg.postback?.title || '',
+          jobId: crypto.randomBytes(16).toString('hex'),
+          buttons: igUsername ? followButtons(rule._id.toString(), igUsername) : undefined,
+        });
+        logger.info(`Follow gate: opening-button resource withheld for ${msg.sender.id} until follow is verified`);
+        return;
+      }
+    }
+
     await queueCommentDM({
       creatorId,
       igUserId,
@@ -563,7 +593,8 @@ async function handleFollowPostback(
     igUserId,
     recipientId: msg.sender.id,
     rule,
-    message: followsCreator ? sendDmStep.content : 'You have not followed us. Kindly follow us from this button.',
+    message: followsCreator ? sendDmStep.content : FOLLOW_RETRY_MESSAGE,
+    ...(followsCreator && sendDmStep.attachment ? { attachmentUrl: sendDmStep.attachment } : {}),
     commentText: '',
     jobId,
     buttons: followsCreator ? primaryButtons : followButtons(rule._id.toString(), igUsername),
@@ -648,11 +679,16 @@ async function handleDM(creatorId: string, igUserId: string, msg: DMMessage, enc
     }
 
     let messageToSend = sendDmStep.content;
-    let followsCreator = true;
     const followStep = rule.flow.find(step => step.type === 'CHECK_FOLLOW');
-    if (followStep && encryptedAccessToken) {
-      followsCreator = await checkFollowerRelationship(igUserId, fromId, decryptToken(encryptedAccessToken));
-      if (!followsCreator) messageToSend = 'Follow us.';
+    let followsCreator = !followStep;
+    if (followStep) {
+      followsCreator = encryptedAccessToken
+        ? await checkFollowerRelationship(igUserId, fromId, decryptToken(encryptedAccessToken))
+        : false;
+      if (!followGateAllowsDelivery({ hasFollowStep: true, hasAccessToken: Boolean(encryptedAccessToken), followsCreator })) {
+        followsCreator = false;
+        messageToSend = FOLLOW_PROMPT_MESSAGE;
+      }
     }
 
     const existingLead = await Lead.exists({ creatorId, instagramUserId: fromId });
@@ -689,7 +725,7 @@ async function handleDM(creatorId: string, igUserId: string, msg: DMMessage, enc
         recipientId: fromId,
         message: messageToSend,
         buttons: !followsCreator && igUsername ? followButtons(rule._id.toString(), igUsername) : primaryButtons,
-        attachmentUrl: sendDmStep.attachment,
+        ...(followsCreator && sendDmStep.attachment ? { attachmentUrl: sendDmStep.attachment } : {}),
         automationRuleId: rule._id.toString(),
         nextAttemptAt: new Date(),
       });
