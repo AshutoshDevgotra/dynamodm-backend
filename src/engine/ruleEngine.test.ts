@@ -27,3 +27,24 @@ describe('matchesKeyword', () => {
     expect(matchesKeyword('I want the checklist', ['guide'])).toBe(false);
   });
 });
+
+import { followGateAllowsDelivery, FOLLOW_RETRY_MESSAGE } from './ruleEngine';
+
+describe('followGateAllowsDelivery', () => {
+  it('allows delivery when there is no follow gate', () => {
+    expect(followGateAllowsDelivery({ hasFollowStep: false, hasAccessToken: false })).toBe(true);
+  });
+  it('withholds resource from non-followers (button tap alone does not unlock)', () => {
+    expect(followGateAllowsDelivery({ hasFollowStep: true, hasAccessToken: true, followsCreator: false })).toBe(false);
+  });
+  it('fails closed when access token is missing', () => {
+    expect(followGateAllowsDelivery({ hasFollowStep: true, hasAccessToken: false, followsCreator: true })).toBe(false);
+  });
+  it('allows delivery only after verified follow', () => {
+    expect(followGateAllowsDelivery({ hasFollowStep: true, hasAccessToken: true, followsCreator: true })).toBe(true);
+  });
+  it('retry copy does not accuse the user', () => {
+    expect(FOLLOW_RETRY_MESSAGE).not.toMatch(/you have not followed/i);
+    expect(FOLLOW_RETRY_MESSAGE).toMatch(/can't see your follow yet/i);
+  });
+});
