@@ -89,4 +89,16 @@ describe('sanitizeIGButtons', () => {
     const clean = sanitizeIGButtons(buttons);
     expect(clean).toHaveLength(3);
   });
+
+  it('drops web_url buttons with invalid URLs so Meta does not reject the DM', () => {
+    const buttons = [
+      { title: 'Referral', url: 'ORANGE20' },
+      { title: 'Bad Space', url: 'https://example.com/my guide' },
+      { title: 'Valid', url: 'https://houseoforange.in/ref' },
+    ];
+    const clean = sanitizeIGButtons(buttons);
+    expect(clean).toBeDefined();
+    expect(clean).toHaveLength(1);
+    expect(clean![0].title).toBe('Valid');
+  });
 });

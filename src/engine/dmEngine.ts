@@ -113,7 +113,25 @@ export async function sendInstagramDM(data: DMJobData): Promise<void> {
         }
       }
     } else {
-      await sendDM(senderIgUserId, recipientId, messageText, accessToken, buttons, attachmentUrl);
+      try {
+        await sendDM(senderIgUserId, recipientId, messageText, accessToken, buttons, attachmentUrl);
+      } catch (error) {
+        if (!buttons?.length || isInstagramSessionInvalidated(error)) throw error;
+        logger.warn('Interactive DM with buttons failed; sending plain-text fallback.', {
+          recipientId,
+          error: (error as Error)?.message,
+        });
+        const buttonLinks = buttons
+          .filter((button) => button.type === 'web_url' && button.url)
+          .map((button) => `👉 ${button.title}: ${button.url}`)
+          .join('\n');
+        await sendDM(
+          senderIgUserId,
+          recipientId,
+          buttonLinks ? `${messageText}\n\n${buttonLinks}` : messageText,
+          accessToken,
+        );
+      }
     }
 
     logger.info(`✅ DM sent successfully to ${recipientId}`);

@@ -293,6 +293,17 @@ export function sanitizeIGButtons(buttons?: unknown): IGButton[] | undefined {
       let url = String(raw.url || '').trim();
       if (!url) continue;
       if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+      try {
+        const parsed = new URL(url);
+        if (!/^https?:$/i.test(parsed.protocol) || !parsed.hostname.includes('.') || /\s/.test(url)) {
+          logger.warn('Skipping IG button with invalid URL', { title, url });
+          continue;
+        }
+        url = parsed.toString();
+      } catch {
+        logger.warn('Skipping IG button with unparseable URL', { title, url });
+        continue;
+      }
       result.push({
         type: 'web_url',
         title,
