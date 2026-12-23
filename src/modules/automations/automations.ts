@@ -32,6 +32,7 @@ function publicAttachmentUrl(id: string, originalName: string): string {
 type IAutomationTrigger = {
   type: 'COMMENT' | 'KEYWORD' | 'STORY_REPLY' | 'LIVE_COMMENT' | 'DM';
   keywords: string[];
+  anyComment?: boolean;
   postId?: string;
 };
 type IAutomationFlowStep = IFlowStep;
@@ -79,6 +80,7 @@ const parseAutomationPayload = (body: any): IAutomationParsed => {
   const {
     name: _name,
     keyword,
+    anyComment,
     triggerType,
     targetPosts,
     ctaLink,
@@ -151,6 +153,7 @@ const parseAutomationPayload = (body: any): IAutomationParsed => {
       ...triggerFromBody,
       type: triggerType,
       keywords: normalizeKeywords(triggerFromBody.keywords),
+      anyComment: Boolean(triggerFromBody.anyComment) && triggerType === 'COMMENT',
     };
     if (!(['COMMENT', 'KEYWORD', 'STORY_REPLY', 'LIVE_COMMENT', 'DM'] as string[]).includes(triggerType)) {
       throw new AppError(`Invalid trigger type "${triggerType}".`, 400);
@@ -188,7 +191,8 @@ const parseAutomationPayload = (body: any): IAutomationParsed => {
     throw new AppError(`Invalid triggerType "${triggerType}". Choose post/reel comments, live comments, story replies, or direct messages.`, 400);
   }
 
-  if (normalizeKeywords(keyword).length === 0) {
+  const anyCommentEnabled = Boolean(anyComment) && triggerTypeUpper === 'COMMENT';
+  if (!anyCommentEnabled && normalizeKeywords(keyword).length === 0) {
     throw new AppError('Add at least one trigger word before saving this automation.', 400);
   }
 
@@ -213,6 +217,7 @@ const parseAutomationPayload = (body: any): IAutomationParsed => {
   const trigger: IAutomationTrigger = {
     type: triggerTypeUpper,
     keywords: normalizeKeywords(keyword),
+    anyComment: anyCommentEnabled,
     ...(selectedTargetPost
       ? { postId: selectedTargetPost }
       : {}),
@@ -292,6 +297,7 @@ const formatAutomation = (auto: any, accountMap?: Map<string, any>) => {
       profilePictureUrl: populatedAccount.profilePictureUrl || populatedAccount.profilePic || populatedAccount.profile?.avatar,
     } : undefined,
     keywords: doc.trigger?.keywords || [],
+    anyComment: Boolean(doc.trigger?.anyComment),
     triggerType: doc.trigger?.type?.toLowerCase() || 'comment',
     targetPosts: doc.trigger?.postId ? [doc.trigger.postId] : [],
     responseMessage: sendDmStep?.content || '',

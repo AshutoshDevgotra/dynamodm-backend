@@ -121,6 +121,11 @@ function normalizeTriggerText(value: unknown): string {
     .replace(/\s+/g, ' ');
 }
 
+export function commentMatchesTrigger(text: string, trigger: { keywords?: string[]; anyComment?: boolean }): boolean {
+  if (trigger?.anyComment) return true;
+  return matchesKeyword(text, trigger?.keywords || []);
+}
+
 export function matchesKeyword(text: string, keywords: string[]): boolean {
   if (!keywords || keywords.length === 0) return true; // match all
   const normalizedText = normalizeTriggerText(text);
@@ -236,7 +241,7 @@ async function handleComment(creatorId: string, igUserId: string, comment: Comme
 
     const excluded = rule.excludedKeywords || [];
     if (excluded.some((keyword) => matchesKeyword(comment.text, [keyword]))) continue;
-    const keywordMatch = matchesKeyword(comment.text, rule.trigger.keywords);
+    const keywordMatch = commentMatchesTrigger(comment.text, rule.trigger);
     const aiMatch = !keywordMatch && rule.aiFallback?.enabled
       ? await aiMatchesComment(comment.text, rule.aiFallback.instruction)
       : false;
