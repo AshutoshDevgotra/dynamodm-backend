@@ -32,6 +32,7 @@ export interface DMMessage {
     mid: string;
     text?: string;
     is_echo?: boolean;
+    quick_reply?: { payload?: string };
     attachments?: Array<{ type?: string; payload?: { url?: string } }>;
     reply_to?: { story?: { id?: string; url?: string } };
   };
@@ -211,8 +212,16 @@ export async function processWebhookEvent(payload: WebhookPayload): Promise<void
     // Process messaging changes
     if (entry.messaging) {
       for (const msg of entry.messaging) {
-        if (msg.postback?.payload) {
-          await handleFollowPostback(creatorId, creatorAccount.igUserId!, msg, creatorAccount.igAccessToken, creatorAccount.igUsername);
+        const postbackPayload = msg.postback?.payload || msg.message?.quick_reply?.payload;
+        if (postbackPayload) {
+          logger.info(`📩 Instagram postback/quick_reply received from ${msg.sender.id}`, {
+            payload: postbackPayload,
+            title: msg.postback?.title || msg.message?.text || '',
+          });
+          const normalizedMsg: DMMessage = msg.postback?.payload
+            ? msg
+            : { ...msg, postback: { title: msg.message?.text || '', payload: postbackPayload } };
+          await handleFollowPostback(creatorId, creatorAccount.igUserId!, normalizedMsg, creatorAccount.igAccessToken, creatorAccount.igUsername);
           continue;
         }
         if (!msg.message || msg.message.is_echo || !msg.message.text) continue;
@@ -543,16 +552,23 @@ async function retryFollowCheckAndDeliver(params: {
 }): Promise<boolean> {
   const { creatorId, igUserId, recipientId, rule, encryptedAccessToken, igUsername, commentText = '' } = params;
   const sendDmStep = rule.flow.find(step => step.type === 'SEND_DM' && step.role !== 'PRE_DM');
-  if (!sendDmStep?.content) return false;
+  if (!sendDmStep?.content) {
+    logger.warn(`⚠️ Follow check for rule ${rule._id} skipped — no primary SEND_DM step with content`);
+    return false;
+  }
 
   const accessToken = decryptToken(encryptedAccessToken);
-  // Instagram can take a moment to expose a newly-created follow. Retry the
+  // Instagram can take a few seconds to expose a newly-created follow. Retry the
   // status check briefly so the confirmation button does not report a false
   // negative immediately after the user follows.
   let followsCreator = false;
-  for (let attempt = 0; attempt < 3 && !followsCreator; attempt += 1) {
+  const maxAttempts = 5;
+  for (let attempt = 0; attempt < maxAttempts && !followsCreator; attempt += 1) {
     followsCreator = await checkFollowerRelationship(igUserId, recipientId, accessToken);
-    if (!followsCreator && attempt < 2) await new Promise((resolve) => setTimeout(resolve, 900));
+    logger.info(`🔎 Follow check attempt ${attempt + 1}/${maxAttempts} for ${recipientId} (rule ${rule._id}): ${followsCreator}`);
+    if (!followsCreator && attempt < maxAttempts - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
   }
 
   if (followsCreator && rule.preDms?.some((item) => item.type === 'EMAIL')) {
@@ -639,10 +655,20 @@ async function handleFollowPostback(
   }
 
   const match = msg.postback?.payload.match(/^FOLLOW_CHECK:([a-f0-9]{24})$/i);
-  if (!match || !encryptedAccessToken) return;
+  if (!match) {
+    logger.warn(`⚠️ Unrecognized postback payload from ${msg.sender.id}: "${msg.postback?.payload}"`);
+    return;
+  }
+  if (!encryptedAccessToken) {
+    logger.warn(`⚠️ Follow check skipped for ${msg.sender.id} — missing access token for creator ${creatorId}`);
+    return;
+  }
 
   const rule = await Automation.findOne({ _id: match[1], creatorId, instagramUserId: igUserId, isActive: true });
-  if (!rule) return;
+  if (!rule) {
+    logger.warn(`⚠️ Follow check skipped for ${msg.sender.id} — active rule ${match[1]} not found for igUserId ${igUserId}`);
+    return;
+  }
 
   await retryFollowCheckAndDeliver({
     creatorId,
