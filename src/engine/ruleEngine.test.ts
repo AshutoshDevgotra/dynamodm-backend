@@ -28,7 +28,24 @@ describe('matchesKeyword', () => {
   });
 });
 
-import { followGateAllowsDelivery, FOLLOW_RETRY_MESSAGE } from './ruleEngine';
+import { followGateAllowsDelivery, FOLLOW_RETRY_MESSAGE, isAlreadyFollowedReply } from './ruleEngine';
+
+describe('isAlreadyFollowedReply', () => {
+  it('matches "Already followed" and common follow-confirmation text replies', () => {
+    expect(isAlreadyFollowedReply('Already followed')).toBe(true);
+    expect(isAlreadyFollowedReply('already followed!')).toBe(true);
+    expect(isAlreadyFollowedReply('I already followed')).toBe(true);
+    expect(isAlreadyFollowedReply('Followed')).toBe(true);
+    expect(isAlreadyFollowedReply('I followed you')).toBe(true);
+    expect(isAlreadyFollowedReply('Done!')).toBe(true);
+  });
+
+  it('does not match unrelated messages', () => {
+    expect(isAlreadyFollowedReply('Send me the link')).toBe(false);
+    expect(isAlreadyFollowedReply('price please')).toBe(false);
+    expect(isAlreadyFollowedReply('')).toBe(false);
+  });
+});
 
 describe('followGateAllowsDelivery', () => {
   it('allows delivery when there is no follow gate', () => {

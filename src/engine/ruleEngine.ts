@@ -52,6 +52,22 @@ type FollowButton = { type: 'web_url' | 'postback'; title: string; url?: string;
 export const FOLLOW_PROMPT_MESSAGE = 'Please follow us first, then tap "Already followed" and we will send your link. 🙏';
 export const FOLLOW_RETRY_MESSAGE = "We can't see your follow yet — it can take a moment to update. Please follow us, then tap 'Already followed' again.";
 
+/** Detects when a follower taps/replies "Already followed" or "Followed" as a DM text/quick-reply. */
+export function isAlreadyFollowedReply(text: string): boolean {
+  const normalized = String(text || '')
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s']/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) return false;
+  return (
+    /\balready\s+followed\b/.test(normalized) ||
+    /^(?:i\s+(?:have\s+|'ve\s+)?followed(?:\s+you)?|followed(?:\s+you)?|done)$/.test(normalized)
+  );
+}
+
 /** Follow gate decision: resource is delivered only when no gate, or follow is verified. Missing token = fail closed. */
 export function followGateAllowsDelivery(input: { hasFollowStep: boolean; hasAccessToken: boolean; followsCreator?: boolean }): boolean {
   if (!input.hasFollowStep) return true;
@@ -516,6 +532,66 @@ async function queuePrimaryAfterEmail(input: {
   });
 }
 
+async function retryFollowCheckAndDeliver(params: {
+  creatorId: string;
+  igUserId: string;
+  recipientId: string;
+  rule: IAutomation;
+  encryptedAccessToken: string;
+  igUsername?: string;
+  commentText?: string;
+}): Promise<boolean> {
+  const { creatorId, igUserId, recipientId, rule, encryptedAccessToken, igUsername, commentText = '' } = params;
+  const sendDmStep = rule.flow.find(step => step.type === 'SEND_DM' && step.role !== 'PRE_DM');
+  if (!sendDmStep?.content) return false;
+
+  const accessToken = decryptToken(encryptedAccessToken);
+  // Instagram can take a moment to expose a newly-created follow. Retry the
+  // status check briefly so the confirmation button does not report a false
+  // negative immediately after the user follows.
+  let followsCreator = false;
+  for (let attempt = 0; attempt < 3 && !followsCreator; attempt += 1) {
+    followsCreator = await checkFollowerRelationship(igUserId, recipientId, accessToken);
+    if (!followsCreator && attempt < 2) await new Promise((resolve) => setTimeout(resolve, 900));
+  }
+
+  if (followsCreator && rule.preDms?.some((item) => item.type === 'EMAIL')) {
+    for (const [index, preDm] of rule.preDms.entries()) {
+      await queueCommentDM({
+        creatorId,
+        igUserId,
+        recipientId,
+        rule,
+        message: preDm.message,
+        commentText,
+        jobId: `${crypto.randomBytes(16).toString('hex')}:pre:${index}`,
+      });
+    }
+    logger.info(`📧 Email collection requested after follow confirmation for ${recipientId}`);
+    return true;
+  }
+
+  const primaryButtons = resolvePrimaryButtons(rule);
+  const jobId = crypto.randomBytes(16).toString('hex');
+  await queueCommentDM({
+    creatorId,
+    igUserId,
+    recipientId,
+    rule,
+    message: followsCreator ? sendDmStep.content : FOLLOW_RETRY_MESSAGE,
+    ...(followsCreator && sendDmStep.attachment ? { attachmentUrl: sendDmStep.attachment } : {}),
+    commentText,
+    jobId,
+    buttons: followsCreator
+      ? primaryButtons
+      : igUsername
+        ? followButtons(rule._id.toString(), igUsername)
+        : undefined,
+  });
+  logger.info(`${followsCreator ? '✅ Follow confirmed; primary DM' : '⏭️ Follow still missing; reminder sent'} for ${recipientId}`);
+  return followsCreator;
+}
+
 async function handleFollowPostback(
   creatorId: string,
   igUserId: string,
@@ -566,51 +642,17 @@ async function handleFollowPostback(
   if (!match || !encryptedAccessToken) return;
 
   const rule = await Automation.findOne({ _id: match[1], creatorId, instagramUserId: igUserId, isActive: true });
-  if (!rule || !igUsername) return;
+  if (!rule) return;
 
-  const accessToken = decryptToken(encryptedAccessToken);
-  // Instagram can take a moment to expose a newly-created follow. Retry the
-  // status check briefly so the confirmation button does not report a false
-  // negative immediately after the user follows.
-  let followsCreator = false;
-  for (let attempt = 0; attempt < 3 && !followsCreator; attempt += 1) {
-    followsCreator = await checkFollowerRelationship(igUserId, msg.sender.id, accessToken);
-    if (!followsCreator && attempt < 2) await new Promise((resolve) => setTimeout(resolve, 900));
-  }
-  const sendDmStep = rule.flow.find(step => step.type === 'SEND_DM' && step.role !== 'PRE_DM');
-  if (!sendDmStep?.content) return;
-
-  if (followsCreator && rule.preDms?.some((item) => item.type === 'EMAIL')) {
-    for (const [index, preDm] of rule.preDms.entries()) {
-      await queueCommentDM({
-        creatorId,
-        igUserId,
-        recipientId: msg.sender.id,
-        rule,
-        message: preDm.message,
-        commentText: '',
-        jobId: `${crypto.randomBytes(16).toString('hex')}:pre:${index}`,
-      });
-    }
-    logger.info(`📧 Email collection requested after follow confirmation for ${msg.sender.id}`);
-    return;
-  }
-
-  const primaryButtons = resolvePrimaryButtons(rule);
-
-  const jobId = crypto.randomBytes(16).toString('hex');
-  await queueCommentDM({
+  await retryFollowCheckAndDeliver({
     creatorId,
     igUserId,
     recipientId: msg.sender.id,
     rule,
-    message: followsCreator ? sendDmStep.content : FOLLOW_RETRY_MESSAGE,
-    ...(followsCreator && sendDmStep.attachment ? { attachmentUrl: sendDmStep.attachment } : {}),
-    commentText: '',
-    jobId,
-    buttons: followsCreator ? primaryButtons : followButtons(rule._id.toString(), igUsername),
+    encryptedAccessToken,
+    igUsername,
+    commentText: msg.postback?.title || '',
   });
-  logger.info(`${followsCreator ? '✅ Follow confirmed; primary DM' : '⏭️ Follow still missing; reminder sent'} for ${msg.sender.id}`);
 }
 
 async function handleDM(creatorId: string, igUserId: string, msg: DMMessage, encryptedAccessToken?: string, igUsername?: string): Promise<void> {
@@ -624,6 +666,53 @@ async function handleDM(creatorId: string, igUserId: string, msg: DMMessage, enc
     metadata: { messageId, from: fromId, text: messageText },
     timestamp: new Date(),
   });
+
+  // Retry follow-check when a user replies "Already followed" / "Followed" as text
+  // (e.g. if they typed it or Instagram delivered the button tap as a message instead of a postback).
+  if (encryptedAccessToken && isAlreadyFollowedReply(messageText)) {
+    const recentFollowLog = await DMLog.findOne({
+      creatorId,
+      instagramUserId: fromId,
+      status: { $in: ['queued', 'sent'] },
+      messageText: { $in: [FOLLOW_PROMPT_MESSAGE, FOLLOW_RETRY_MESSAGE] },
+    }).sort({ createdAt: -1 }).select('automationRuleId');
+
+    let pendingFollowRule = recentFollowLog?.automationRuleId
+      ? await Automation.findOne({ _id: recentFollowLog.automationRuleId, creatorId, instagramUserId: igUserId, isActive: true })
+      : null;
+
+    if (!pendingFollowRule) {
+      const lead = await Lead.findOne({ creatorId, instagramUserId: fromId }).select('automationRuleId');
+      if (lead?.automationRuleId) {
+        pendingFollowRule = await Automation.findOne({ _id: lead.automationRuleId, creatorId, instagramUserId: igUserId, isActive: true });
+      }
+    }
+
+    if (pendingFollowRule?.flow.some((step) => step.type === 'CHECK_FOLLOW')) {
+      const sendDmStep = pendingFollowRule.flow.find((step) => step.type === 'SEND_DM' && step.role !== 'PRE_DM');
+      const alreadyDelivered = sendDmStep?.content
+        ? await DMLog.exists({
+            creatorId,
+            automationRuleId: pendingFollowRule._id,
+            instagramUserId: fromId,
+            messageText: sendDmStep.content,
+            status: { $in: ['queued', 'sent'] },
+          })
+        : false;
+      if (!alreadyDelivered) {
+        await retryFollowCheckAndDeliver({
+          creatorId,
+          igUserId,
+          recipientId: fromId,
+          rule: pendingFollowRule,
+          encryptedAccessToken,
+          igUsername,
+          commentText: messageText,
+        });
+        return;
+      }
+    }
+  }
 
   // Email-collection flows ask the recipient to reply with an address. Save a
   // valid reply to the creator's lead even when it is not itself an automation
