@@ -253,34 +253,33 @@ async function handleComment(creatorId: string, igUserId: string, comment: Comme
     logger.info(`✅ Rule ${rule._id} matched for comment from ${comment.from.id}`);
 
     const jobId = crypto.createHash('sha256').update(`${creatorId}:${rule._id}:${comment.id}`).digest('hex');
-    if (comment.id && await DMJob.exists({ jobId })) {
+    if (comment.id && await DMJob.exists({ jobId: { $in: [jobId, `${jobId}:opening`, `${jobId}:follow-request`, `${jobId}:pre:0`] } })) {
       logger.info(`Skipping duplicate comment event ${comment.id}`);
       continue;
     }
 
-    if (eventTriggerType !== 'STORY_REPLY' && rule.publicReply?.enabled && rule.publicReply.message && comment.id && encryptedAccessToken) {
+    // One-time per Instagram user ID per automation rule (prevents repeat triggers
+    // when the same user posts multiple comments, including catch-all/anything rules).
+    const alreadyTriggeredForUser = await DMLog.exists({
+      creatorId,
+      automationRuleId: rule._id,
+      instagramUserId: comment.from.id,
+      status: { $in: ['queued', 'sent'] },
+    });
+    if (alreadyTriggeredForUser && !bypassesCoolingPeriod(comment.from.id)) {
+      logger.info(`⏭️ Skipping rule ${rule._id} — user ${comment.from.id} already received this automation once`);
+      continue;
+    }
+
+    if (eventTriggerType !== 'STORY_REPLY' && rule.publicReply?.enabled && (rule.publicReply.messages?.length || rule.publicReply.message) && comment.id && encryptedAccessToken) {
       try {
-        const publicMessages = rule.publicReply.messages?.length ? rule.publicReply.messages : [rule.publicReply.message];
+        const publicMessages = rule.publicReply.messages?.length ? rule.publicReply.messages : [rule.publicReply.message!];
         const index = comment.id.split('').reduce((total, char) => total + char.charCodeAt(0), 0) % publicMessages.length;
         await publicReplyToComment(comment.id, publicMessages[index], decryptToken(encryptedAccessToken));
         logger.info(`✅ Public reply sent for comment ${comment.id}`);
       } catch (publicReplyError: any) {
         logger.error('Public Instagram comment reply failed', publicReplyError?.message || publicReplyError);
       }
-    }
-
-    // Short application-level duplicate guard; this is not an Instagram limit.
-    const cooldownSince = new Date(Date.now() - AUTOMATION_COOLDOWN_MINUTES * 60 * 1000);
-    const recentDM = await DMLog.exists({
-      creatorId,
-      automationRuleId: rule._id,
-      instagramUserId: comment.from.id,
-      status: { $in: ['queued', 'sent'] },
-      createdAt: { $gte: cooldownSince },
-    });
-    if (recentDM && !bypassesCoolingPeriod(comment.from.id)) {
-      logger.info(`⏭️ Skipping rule ${rule._id} — user ${comment.from.id} is in cooldown`);
-      continue;
     }
 
     const sendDmStep = rule.flow.find(step => step.type === 'SEND_DM' && step.role !== 'PRE_DM');

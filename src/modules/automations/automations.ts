@@ -201,9 +201,16 @@ const parseAutomationPayload = (body: any): IAutomationParsed => {
   }
 
   const publicReplyEnabled = Boolean(body.publicReply?.enabled ?? sendPublicReply);
-  const publicReplyMessages = Array.isArray(body.publicReplyMessages)
+  const rawPublicReplyMessages = Array.isArray(body.publicReplyMessages)
     ? body.publicReplyMessages.map((message: unknown) => String(message).trim()).filter(Boolean)
     : String(publicReplyMessage ?? (triggerTypeUpper === 'COMMENT' ? 'Check your DM. Link has been sent.' : '')).split(/\r?\n/).map((message) => message.trim()).filter(Boolean);
+  const seenPublicReplies = new Set<string>();
+  const publicReplyMessages = rawPublicReplyMessages.filter((message: string) => {
+    const key = message.toLowerCase();
+    if (seenPublicReplies.has(key)) return false;
+    seenPublicReplies.add(key);
+    return true;
+  });
   const publicReplyText = publicReplyMessages[0] || '';
   if (publicReplyEnabled && publicReplyMessages.length < 2) {
     throw new AppError('Add at least 2 public reply variants when public replies are enabled.', 400);
