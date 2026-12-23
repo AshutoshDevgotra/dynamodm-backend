@@ -274,9 +274,16 @@ async function handleComment(creatorId: string, igUserId: string, comment: Comme
     if (eventTriggerType !== 'STORY_REPLY' && rule.publicReply?.enabled && (rule.publicReply.messages?.length || rule.publicReply.message) && comment.id && encryptedAccessToken) {
       try {
         const publicMessages = rule.publicReply.messages?.length ? rule.publicReply.messages : [rule.publicReply.message!];
-        const index = comment.id.split('').reduce((total, char) => total + char.charCodeAt(0), 0) % publicMessages.length;
+        // Strictly alternate public replies across consecutive comments (atomic round-robin).
+        const updatedRule = await Automation.findByIdAndUpdate(
+          rule._id,
+          { $inc: { 'publicReply.cursor': 1 } },
+          { new: false, select: 'publicReply.cursor' },
+        );
+        const cursor = Math.max(0, Number(updatedRule?.publicReply?.cursor) || 0);
+        const index = cursor % publicMessages.length;
         await publicReplyToComment(comment.id, publicMessages[index], decryptToken(encryptedAccessToken));
-        logger.info(`✅ Public reply sent for comment ${comment.id}`);
+        logger.info(`✅ Public reply variant #${index + 1}/${publicMessages.length} sent for comment ${comment.id}`);
       } catch (publicReplyError: any) {
         logger.error('Public Instagram comment reply failed', publicReplyError?.message || publicReplyError);
       }

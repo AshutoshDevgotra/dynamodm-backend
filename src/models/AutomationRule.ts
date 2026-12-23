@@ -28,6 +28,7 @@ export interface IAutomation extends Document {
     enabled: boolean;
     message?: string;
     messages?: string[];
+    cursor?: number;
   };
   aiFallback?: { enabled: boolean; instruction?: string };
   excludedKeywords?: string[];
@@ -83,6 +84,7 @@ const AutomationSchema = new Schema<IAutomation>(
       enabled: { type: Boolean, default: false },
       message: { type: String },
       messages: { type: [String], default: [] },
+      cursor: { type: Number, default: 0 },
     },
     aiFallback: { enabled: { type: Boolean, default: false }, instruction: { type: String } },
     excludedKeywords: { type: [String], default: [] },
