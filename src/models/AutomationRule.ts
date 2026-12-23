@@ -44,7 +44,7 @@ export interface IAutomation extends Document {
     buttonLabel?: string;
     buttonUrl?: string;
     trackButtonClicks?: boolean;
-    buttons?: { type: 'web_url'; title: string; url: string }[];
+    buttons?: { type: 'web_url' | 'postback'; title: string; url?: string; payload?: string }[];
   };
   isActive: boolean;
   stats: {
@@ -102,9 +102,10 @@ const AutomationSchema = new Schema<IAutomation>(
       trackButtonClicks: Boolean,
       buttons: [{
         _id: false,
-        type: { type: String, enum: ['web_url'], default: 'web_url' },
+        type: { type: String, enum: ['web_url', 'postback'], default: 'web_url' },
         title: String,
         url: String,
+        payload: String,
       }],
     },
     isActive: { type: Boolean, default: true },

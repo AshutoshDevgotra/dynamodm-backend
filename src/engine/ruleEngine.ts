@@ -83,21 +83,32 @@ function followButtons(ruleId: string, igUsername: string): FollowButton[] {
   ];
 }
 
-function resolvePrimaryButtons(rule: IAutomation): { type: 'web_url'; title: string; url: string }[] | undefined {
+function resolvePrimaryButtons(rule: IAutomation): FollowButton[] | undefined {
   if (rule.primaryDm?.buttons?.length) {
-    const valid = rule.primaryDm.buttons
-      .filter((b) => b?.title?.trim() && b?.url?.trim())
-      .slice(0, 3)
-      .map((b) => ({ type: 'web_url' as const, title: b.title.trim().substring(0, 20), url: b.url.trim() }));
+    const valid: FollowButton[] = [];
+    for (const b of rule.primaryDm.buttons) {
+      const title = b?.title?.trim().substring(0, 20);
+      if (!title) continue;
+      const url = b?.url?.trim();
+      if (b.type === 'postback' || !url) {
+        valid.push({ type: 'postback', title, payload: (b.payload || `CTA_TEXT:${title}`).trim().substring(0, 1000) });
+      } else {
+        valid.push({ type: 'web_url', title, url });
+      }
+      if (valid.length >= 3) break;
+    }
     if (valid.length > 0) return valid;
   }
-  if (rule.primaryDm?.buttonUrl?.trim() && rule.primaryDm?.buttonLabel?.trim()) {
-    return [{ type: 'web_url' as const, title: rule.primaryDm.buttonLabel.trim().substring(0, 20), url: rule.primaryDm.buttonUrl.trim() }];
+  if (rule.primaryDm?.buttonLabel?.trim()) {
+    const title = rule.primaryDm.buttonLabel.trim().substring(0, 20);
+    const url = rule.primaryDm.buttonUrl?.trim();
+    if (url) return [{ type: 'web_url', title, url }];
+    return [{ type: 'postback', title, payload: `CTA_TEXT:${title}` }];
   }
   const legacyCta = (rule as any).ctaLink?.trim();
   if (legacyCta) {
     const label = (rule.primaryDm?.buttonLabel?.trim() || 'Open Link').substring(0, 20);
-    return [{ type: 'web_url' as const, title: label, url: legacyCta }];
+    return [{ type: 'web_url', title: label, url: legacyCta }];
   }
   return undefined;
 }
@@ -651,6 +662,11 @@ async function handleFollowPostback(
       buttons: resolvePrimaryButtons(rule),
     });
     logger.info(`✅ Opening button "${msg.postback?.title || ''}" tapped; primary DM queued for ${msg.sender.id}`);
+    return;
+  }
+
+  if (msg.postback?.payload?.startsWith('CTA_TEXT:')) {
+    logger.info(`📩 CTA text button tapped by ${msg.sender.id}: "${msg.postback?.title || msg.postback.payload.slice(9)}"`);
     return;
   }
 

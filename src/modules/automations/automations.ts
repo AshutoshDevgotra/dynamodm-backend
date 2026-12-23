@@ -47,7 +47,7 @@ type IAutomationParsed = {
     buttonLabel?: string;
     buttonUrl?: string;
     trackButtonClicks?: boolean;
-    buttons?: { type: 'web_url'; title: string; url: string }[];
+    buttons?: { type: 'web_url' | 'postback'; title: string; url?: string; payload?: string }[];
   };
 };
 
@@ -112,8 +112,8 @@ const parseAutomationPayload = (body: any): IAutomationParsed => {
     buttonTitle: (String(rawOpening.buttonTitle ?? body.openingButtonTitle ?? 'Send me').trim() || 'Send me').substring(0, 20),
   };
 
-  // Normalise buttons array — up to 3 web_url buttons from the form
-  type ButtonDef = { type: 'web_url'; title: string; url: string };
+  // Normalise buttons array — up to 3 buttons (web_url if URL provided, postback text button otherwise)
+  type ButtonDef = { type: 'web_url' | 'postback'; title: string; url?: string; payload?: string };
   // Some clients send the composer fields at the top level while older
   // clients send them inside `primaryDm`. Read both shapes before persisting
   // so a DM-triggered rule cannot silently lose its CTA buttons.
@@ -124,19 +124,30 @@ const parseAutomationPayload = (body: any): IAutomationParsed => {
   const rawPrimaryDmType = primaryDmType ?? primaryDmInput.type;
   const normalizedButtons: ButtonDef[] = Array.isArray(rawButtons)
     ? (rawButtons as any[])
-        .filter((b) => b?.title?.trim() && b?.url?.trim())
+        .filter((b) => b?.title?.trim())
         .slice(0, 3)
-        .map((b) => ({ type: 'web_url' as const, title: String(b.title).trim().substring(0, 20), url: String(b.url).trim() }))
+        .map((b) => {
+          const title = String(b.title).trim().substring(0, 20);
+          const url = String(b.url || '').trim();
+          if (url) {
+            return { type: 'web_url' as const, title, url };
+          }
+          const payload = String(b.payload || `CTA_TEXT:${title}`).trim().substring(0, 1000);
+          return { type: 'postback' as const, title, payload };
+        })
     : rawButtonUrl?.trim() && rawButtonLabel?.trim()
     ? [{ type: 'web_url' as const, title: String(rawButtonLabel).trim().substring(0, 20), url: String(rawButtonUrl).trim() }]
+    : rawButtonLabel?.trim()
+    ? [{ type: 'postback' as const, title: String(rawButtonLabel).trim().substring(0, 20), payload: `CTA_TEXT:${String(rawButtonLabel).trim().substring(0, 20)}` }]
     : ctaLink?.trim()
     ? [{ type: 'web_url' as const, title: (rawButtonLabel && String(rawButtonLabel).trim().substring(0, 20)) || 'Open Link', url: String(ctaLink).trim() }]
     : [];
 
+  const firstWebUrl = normalizedButtons.find((b) => b.type === 'web_url' && b.url)?.url || '';
   const parsedPrimaryDm = {
     type: normalizedButtons.length > 0 ? ('TEXT_BUTTON' as const) : (rawPrimaryDmType === 'TEXT_BUTTON' ? ('TEXT_BUTTON' as const) : ('TEXT' as const)),
     buttonLabel: normalizedButtons[0]?.title || String(rawButtonLabel || '').trim().substring(0, 20),
-    buttonUrl: normalizedButtons[0]?.url || String(rawButtonUrl || ctaLink || '').trim(),
+    buttonUrl: firstWebUrl || String(rawButtonUrl || ctaLink || '').trim(),
     trackButtonClicks: Boolean(trackButtonClicks ?? primaryDmInput.trackButtonClicks),
     buttons: normalizedButtons,
   };
