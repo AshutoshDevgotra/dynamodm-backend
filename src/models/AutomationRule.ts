@@ -20,6 +20,7 @@ export interface IAutomation extends Document {
   trigger: {
     type: 'COMMENT' | 'KEYWORD' | 'STORY_REPLY' | 'LIVE_COMMENT' | 'DM';
     keywords: string[];
+    anyComment?: boolean;
     postId?: string;
   };
   flow: IFlowStep[];
@@ -66,6 +67,7 @@ const AutomationSchema = new Schema<IAutomation>(
     trigger: {
       type: { type: String, enum: ['COMMENT', 'KEYWORD', 'STORY_REPLY', 'LIVE_COMMENT', 'DM'], required: true },
       keywords: { type: [String], default: [] },
+      anyComment: { type: Boolean, default: false },
       postId: { type: String }
     },
     flow: [{

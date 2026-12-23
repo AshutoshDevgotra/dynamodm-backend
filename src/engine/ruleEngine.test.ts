@@ -1,4 +1,4 @@
-import { extractStoryReplyId, matchesKeyword } from './ruleEngine';
+import { commentMatchesTrigger, extractStoryReplyId, matchesKeyword } from './ruleEngine';
 
 describe('extractStoryReplyId', () => {
   it('supports the reply_to story payload used by Instagram messaging webhooks', () => {
@@ -46,5 +46,16 @@ describe('followGateAllowsDelivery', () => {
   it('retry copy does not accuse the user', () => {
     expect(FOLLOW_RETRY_MESSAGE).not.toMatch(/you have not followed/i);
     expect(FOLLOW_RETRY_MESSAGE).toMatch(/can't see your follow yet/i);
+  });
+});
+
+describe('commentMatchesTrigger (any comment)', () => {
+  it('fires for any comment when anyComment is on, even without trigger word', () => {
+    expect(commentMatchesTrigger('nice reel!', { keywords: ['GUIDE'], anyComment: true })).toBe(true);
+    expect(commentMatchesTrigger('🔥🔥', { keywords: [], anyComment: true })).toBe(true);
+  });
+  it('keeps exact keyword behaviour when anyComment is off', () => {
+    expect(commentMatchesTrigger('nice reel!', { keywords: ['GUIDE'], anyComment: false })).toBe(false);
+    expect(commentMatchesTrigger('GUIDE please', { keywords: ['GUIDE'] })).toBe(true);
   });
 });
